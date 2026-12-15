@@ -9,7 +9,7 @@
 
 | 需要 | 说明 |
 |---|---|
-| 1 个 GitHub 账号 | 有 Actions 配额即可（免费版 2000 分钟/月，本任务每天约 1 分钟） |
+| 1 个 GitHub 账号 | 免费版私库 2000 分钟/月 ubuntu runner（公库不限量）。本工作流 2 个作业：正常每天 3–4 分钟（≈100–120 分钟/月），最坏（Passcode 三轮重试）每天 ~40 分钟（≈1200 分钟/月）——都够用 |
 | 1 个 InfiniCLOUD 账号 | 要保活的账号 |
 | （可选）WebDAV 凭据 | 想要额外的存储使用痕迹才需要，见 §4 |
 
@@ -35,8 +35,8 @@ git push -u origin main
 | `INFINICLOUD_WEBDAV_URL` | `https://xxx.infini-cloud.net/xxx/`（Apps Connection 页面给的 WebDAV 根地址） | 可选 |
 | `INFINICLOUD_WEBDAV_USER` | WebDAV 用户名 | 可选 |
 | `INFINICLOUD_WEBDAV_PASS` | WebDAV 密码（可能与账号密码不同） | 可选 |
-| `INFINICLOUD_IMAP_AUTH` | QQ 邮箱授权码（16 位，不是邮箱登录密码，生成方法见 §4.1） | ✅ 需要邮箱 Passcode 时必填 |
-| `INFINICLOUD_IMAP_USER` | IMAP 登录名（默认 = 完整邮箱地址，不填也行） | 可选 |
+| `INFINICLOUD_IMAP_AUTH` | QQ 邮箱授权码（16 位，不是邮箱登录密码，生成方法见 §4.1） | ✅ 服务端触发邮箱 Passcode 时必填 |
+| `INFINICLOUD_IMAP_USER` | 收码的邮箱地址（= 账号邮箱，完整地址） | 配了 AUTH 就必填（缺了启动即报错） |
 | `INFINICLOUD_IMAP_HOST` | 默认 `imap.qq.com:993`，非 QQ 邮箱才填 | 可选 |
 
 所有 Secrets 统一带 `INFINICLOUD_` 前缀，方便这个仓库将来再放别的服务的
@@ -113,8 +113,8 @@ WebDAV 的 URL / 用户名 / 密码（密码可能与账号密码不同，也可
 3. 点击「生成授权码」，得到一个 **16 位授权码**（不是 QQ 密码，也不是邮箱登录密码）
 4. 把它填进 `INFINICLOUD_IMAP_AUTH`（本地则写 config.json 的 `mail.auth`）
 
-取码行为：登录脚本每 10 秒扫一次今天 INBOX 里最新 6 封邮件（按发件人/主题匹配
-InfiniCLOUD），最长等 600 秒；**整个窗口复用一条 IMAP 连接**（每 10 秒只重新搜索取信、不重新登录——QQ 对 IMAP 登录有频控，每轮都登录会把自己限死）；只读 INBOX，不删邮件。未配置授权码时，若服务端要求
+取码行为：登录脚本每 10 秒扫一次 INBOX 最新 10 封邮件（全量搜索取最新、按发件人/主题匹配
+InfiniCLOUD；不依赖 QQ 不可靠的 SINCE 过滤），最长等 600 秒；**整个窗口复用一条 IMAP 连接**（每 10 秒只重新搜索取信、不重新登录——QQ 对 IMAP 登录有频控，每轮都登录会把自己限死）；只读 INBOX，不删邮件。未配置授权码时，若服务端要求
 Passcode，脚本会在第 3 步报明确错误并退出 1。
 
 ## 5. 排障
@@ -144,6 +144,10 @@ Passcode，脚本会在第 3 步报明确错误并退出 1。
   红色 = 该去看通知/日志了；绿色 = 一切正常。
 - **cron 没在精确 02:00 触发？** 免费 GHA 的 schedule 有延迟（可能晚几分钟到半小时），
   对保活场景无所谓。
+- **配额够吗？** 私库免费版 2000 分钟/月；本工作流正常 ~120 分钟/月（2 个作业、每天 3–4 分钟），
+  最坏 ~1200 分钟/月，都够用。公库不限量。额度 1 号重置。
+- **仓库长期没 push 时 cron 可能不触发？** GitHub 已知行为：长期无活动的仓库，
+  schedule 任务可能被跳过。平时每月手动 Run 一次（或 push 一下）即可保持活性。
 - **会限流/被封吗？** 官方对「不活跃」有处理，对保活频率没有文档承诺；
   每天 1 次是温和的。多账号之间脚本自动间隔 2 秒。
 - **密码安全？** 密码只存在于 GitHub Secrets（加密）和本地 gitignore 的

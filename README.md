@@ -38,15 +38,15 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
    | `INFINICLOUD_WEBDAV_URL` | My Page → Apps Connection 里记录的 WebDAV 根地址 | 可选 |
    | `INFINICLOUD_WEBDAV_USER` | WebDAV 用户名 | 可选 |
    | `INFINICLOUD_WEBDAV_PASS` | WebDAV 密码（**可能与账号密码不同**） | 可选 |
-| `INFINICLOUD_IMAP_AUTH` | QQ 邮箱授权码（16 位，**不是邮箱登录密码**；生成方法见 USER.md §4.1） | 服务端要求 Passcode 时必填 |
-| `INFINICLOUD_IMAP_USER` | IMAP 登录名（默认 = 完整邮箱地址） | 可选 |
-| `INFINICLOUD_IMAP_HOST` | 默认 `imap.qq.com:993` | 可选 |
+   | `INFINICLOUD_IMAP_AUTH` | QQ 邮箱授权码（16 位，**不是邮箱登录密码**；生成方法见 USER.md §4.1） | 服务端要求 Passcode 时必填 |
+   | `INFINICLOUD_IMAP_USER` | 收码的邮箱地址（完整地址，= 账号邮箱） | 配了 AUTH 就必填（缺了启动即报错） |
+   | `INFINICLOUD_IMAP_HOST` | 默认 `imap.qq.com:993` | 可选 |
 
    统一带 `INFINICLOUD_` 前缀，便于同一仓库将来放其他服务的 Secrets 分区。
-   只配 `INFINICLOUD_ACCOUNTS` 也行：那时脚本只做登录保活，跳过 WebDAV 探活。
+   只配 `INFINICLOUD_ACCOUNTS` 也能跑（跳过 WebDAV 探活）；若服务端在登录中弹出邮箱 Passcode 环节（2026-12 起），则必须补齐 `INFINICLOUD_IMAP_AUTH` + `INFINICLOUD_IMAP_USER`，否则第 3 步报明确错误。
    **多账号**：全写在 `INFINICLOUD_ACCOUNTS` 里逗号分隔即可，每个账号独立
    Session、独立失败，互不影响。
-3. **Actions 页 → 手动 Run workflow 一次**，确认日志以 `保活完成 - 全部成功（exit 0）` 结尾。
+3. **Actions 页 → 手动 Run workflow 一次**，确认日志以 `全部完成`（exit 0）结尾。
    通过后不用管了，cron 每天 02:00 自动执行。
 
 ## 失败通知（零代码档）
