@@ -1,0 +1,30 @@
+name: InfiniCLOUD Keep Alive
+
+on:
+  schedule:
+    # 每天北京时间凌晨2点执行 (UTC 18:00)
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run keep alive
+        env:
+          ACCOUNTS: ${{ secrets.ACCOUNTS }}
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
+          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
+          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+        run: python3 keep_alive.py

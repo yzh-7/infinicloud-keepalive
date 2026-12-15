@@ -1,0 +1,5 @@
+# 本地账号配置（含密码，永不入库）
+config.json
+__pycache__/
+*.pyc
+.venv/

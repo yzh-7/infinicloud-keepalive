@@ -1,0 +1,81 @@
+# InfiniCLOUD Keep Alive（自维护版）
+
+InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账号因「长期不活跃」被官方处理
+（官方 2026-05 发布公告），并可选做一次 **WebDAV 只读探活**（PROPFIND）作为额外的使用痕迹。
+
+> 登录流程是服务端的 5 步 OAuth2 网页行为——端点、表单字段属于服务端事实
+>（可参考公开逆向资料，如 [ikun5200/infini-cloud](https://github.com/ikun5200/infini-cloud)）。
+> 本仓库代码为**独立重写**，不复用任何现有仓库的实现；官方改版时只需更新
+> `keep_alive.py` 顶部的 `SVC` 事实表。
+
+## 文件
+
+| 文件 | 说明 |
+|---|---|
+| `keep_alive.py` | 全部逻辑：5 步 OAuth2 登录 + 可选 WebDAV PROPFIND + 多账号 |
+| `.github/workflows/keep_alive.yml` | 每天北京时间 02:00（UTC 18:00）自动跑 + 可手动触发 |
+| `requirements.txt` | requests / certifi / urllib3 |
+| `.gitignore` | 排除本地 `config.json`（含密码，永不入库） |
+
+## 部署（三步）
+
+1. 在 GitHub 新建仓库（public/private 均可，敏感信息只存在 Secrets 里），把这些文件推上去
+2. 仓库 **Settings → Secrets and variables → Actions**，添加：
+
+   | Name | Value | 必填 |
+   |------|-------|:---:|
+   | `ACCOUNTS` | `你的InfiniCLOUD账号:密码`（多账号用逗号分隔） | ✅ |
+   | `WEBDAV_URL` | My Page → Apps Connection 里记录的 WebDAV 根地址 | 可选 |
+   | `WEBDAV_USER` | WebDAV 用户名 | 可选 |
+   | `WEBDAV_PASS` | WebDAV 密码（**可能与账号密码不同**） | 可选 |
+
+   只配 `ACCOUNTS` 也行：那时脚本只做登录保活，跳过 WebDAV 探活。
+3. **Actions 页 → 手动 Run workflow 一次**，确认日志以 `保活完成 - 全部成功（exit 0）` 结尾。
+   通过后不用管了，cron 每天 02:00 自动执行。
+
+## 失败通知（零代码档）
+
+脚本在任何失败时返回非零退出码，workflow 标红，然后：
+
+- **GitHub 通知收件箱 / 手机 App**：默认就生效，失败 run 会进通知
+- **邮件**（需要勾一次，30 秒）：仓库页 → 右上角铃铛图标 → **Customize** →
+  Email 区把 **Builds** 改成 *All activity*，之后每次失败 GitHub 会发邮件
+- 想升级到「微信推失败原因」再回来改脚本（WxPusher / Bark / 钉钉，任选）
+
+## 退出码
+
+| 码 | 含义 |
+|---|---|
+| 0 | 全部账号登录成功，且 WebDAV 探活通过（或未配置） |
+| 1 | 有账号登录失败 |
+| 2 | 登录全部成功，但 WebDAV 探活失败 |
+| 3 | 配置错误（一个账号都没配） |
+
+## 排障（日志会打印失败在哪一步）
+
+- **Step 1**（SSO 入口非 302）→ 官方 SSO 入口变了
+- **Step 2**（拿不到 `state`）→ 登录页 HTML 结构变了
+- **Step 3**（POST 非 302）→ 凭据错误，或登录流程加了新环节（先去官网手动登录一次对比）
+- **Step 5**（被弹回登录页）→ 凭据错误或登录态失效
+- **exit 2** → WebDAV 凭据错或端点挂
+
+注意：官方 2026-07-07 上过一次新认证系统（强制重置密码）。如果某天突然失败，
+先用手机浏览器打开官网确认登录页是否还长一样。
+
+## 本地调试
+
+```bash
+pip install -r requirements.txt
+# 方式一：环境变量
+ACCOUNTS="id:pass" WEBDAV_URL="https://..." WEBDAV_USER="..." WEBDAV_PASS="..." python3 keep_alive.py
+# 方式二：config.json（已 gitignore），然后
+python3 keep_alive.py --list               # 列出账号
+python3 keep_alive.py --accounts id1       # 只保活 id1
+python3 keep_alive.py --no-probe          # 跳过 WebDAV 探活
+```
+
+## 注意事项
+
+- 非官方脚本，模拟网页登录；官方随时可能改流程或拦截数据中心 IP
+- 密码存 GitHub Secrets（加密）；仓库可以公开，但密码**不要**写进任何被提交的文件
+- 多账号之间自动间隔 2 秒，避免请求过快
