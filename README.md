@@ -8,12 +8,19 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 > 本仓库代码为**独立重写**，不复用任何现有仓库的实现；官方改版时只需更新
 > `keep_alive.py` 顶部的 `SVC` 事实表。
 
+## 文档
+
+- [USER.md](USER.md) —— 使用文档：从零部署到日常排障
+- [DESIGN.md](DESIGN.md) —— 设计文档：流程取舍、异常矩阵、维护清单
+- 本文件 —— 快速上手（3 分钟）
+
 ## 文件
 
 | 文件 | 说明 |
 |---|---|
 | `keep_alive.py` | 全部逻辑：5 步 OAuth2 登录 + 可选 WebDAV PROPFIND + 多账号 |
 | `.github/workflows/keep_alive.yml` | 每天北京时间 02:00（UTC 18:00）自动跑 + 可手动触发 |
+| `tests/test_keep_alive.py` | 离线单元测试（38 用例，mock 掉网络，可本地直接跑） |
 | `requirements.txt` | requests / certifi / urllib3 |
 | `.gitignore` | 排除本地 `config.json`（含密码，永不入库） |
 
@@ -73,6 +80,14 @@ python3 keep_alive.py --list               # 列出账号
 python3 keep_alive.py --accounts id1       # 只保活 id1
 python3 keep_alive.py --no-probe          # 跳过 WebDAV 探活
 ```
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v    # 38 用例，离线，不碰网络
+```
+
+设计取舍与每类测试的对应关系见 [DESIGN.md §6](DESIGN.md)。
 
 ## 注意事项
 
