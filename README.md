@@ -3,7 +3,8 @@
 InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账号因「长期不活跃」被官方处理
 （官方 2026-05 发布公告），并可选做一次 **WebDAV 只读探活**（PROPFIND）作为额外的使用痕迹。
 
-> 登录流程是服务端 4 步 OAuth2 网页行为（2026-12 起 SSO 后端为
+> 登录流程是服务端 5 步 OAuth2 网页行为（第 3 步邮箱 Passcode 仅当服务端要求时发生，
+> 脚本经 IMAP 自动取码；2026-12 起 SSO 后端为
 > Keycloak：`sso.infinicloud.com/realms/one`）——端点、表单字段属于服务端事实
 >（可参考公开逆向资料，如 [ikun5200/infini-cloud](https://github.com/ikun5200/infini-cloud)）。
 > 本仓库代码为**独立重写**，登录表单在运行时泛化解析（字段名/隐藏项自动跟随
@@ -20,9 +21,9 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 
 | 文件 | 说明 |
 |---|---|
-| `keep_alive.py` | 全部逻辑：4 步 OAuth2 登录（运行时泛化解析表单）+ 可选 WebDAV PROPFIND + 多账号 |
+| `keep_alive.py` | 全部逻辑：5 步 OAuth2 登录（运行时泛化解析表单 + 邮箱 Passcode IMAP 取码）+ 可选 WebDAV PROPFIND + 多账号 |
 | `.github/workflows/keep_alive.yml` | 每天北京时间 02:00（UTC 18:00）自动跑 + 可手动触发 |
-| `tests/test_keep_alive.py` | 离线单元测试（43 用例，mock 掉网络，可本地直接跑） |
+| `tests/test_keep_alive.py` | 离线单元测试（63 用例，mock 掉网络，可本地直接跑） |
 | `requirements.txt` | requests / certifi / urllib3 |
 | `.gitignore` | 排除本地 `config.json`（含密码，永不入库） |
 
@@ -37,6 +38,9 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
    | `INFINICLOUD_WEBDAV_URL` | My Page → Apps Connection 里记录的 WebDAV 根地址 | 可选 |
    | `INFINICLOUD_WEBDAV_USER` | WebDAV 用户名 | 可选 |
    | `INFINICLOUD_WEBDAV_PASS` | WebDAV 密码（**可能与账号密码不同**） | 可选 |
+| `INFINICLOUD_IMAP_AUTH` | QQ 邮箱授权码（16 位，**不是邮箱登录密码**；生成方法见 USER.md §4.1） | 服务端要求 Passcode 时必填 |
+| `INFINICLOUD_IMAP_USER` | IMAP 登录名（默认 = 完整邮箱地址） | 可选 |
+| `INFINICLOUD_IMAP_HOST` | 默认 `imap.qq.com:993` | 可选 |
 
    统一带 `INFINICLOUD_` 前缀，便于同一仓库将来放其他服务的 Secrets 分区。
    只配 `INFINICLOUD_ACCOUNTS` 也行：那时脚本只做登录保活，跳过 WebDAV 探活。
@@ -66,14 +70,15 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 ## 排障（日志会打印失败在哪一步）
 
 - **Step 1**（SSO 入口没落到登录表单页）→ SSO 入口地址变了
-- **Step 2**（POST 表单后没拿到 302）→ 密码错，或登录表单加了新字段/人机验证
+- **Step 2**（POST 表单后既没拿到 302 也没进 Passcode 页）→ 密码错，或登录表单加了新字段/人机验证
   （日志会列出当前表单字段名，对着加）
-- **Step 3**（302 跳转链异常）→ 跳转链中途中断/超限/又落回登录页
-- **Step 4**（被弹回登录页）→ 凭据错误或登录态没建立
+- **Step 3**（邮箱 Passcode 环节）→ 没配 IMAP 授权码；或 600 秒内没收到/没解析到验证码
+- **Step 4**（302 跳转链异常）→ 跳转链中途中断/超限/又落回登录页
+- **Step 5**（被弹回登录页）→ 凭据错误或登录态没建立
 - **exit 2** → WebDAV 凭据错或端点挂
 
 注意：官方 2026-07-07 上过一次新认证系统（强制重置密码），2026-12 SSO 又迁到
-Keycloak。如果某天突然失败，先用手机浏览器打开官网手动登录一次，看页面变化。
+Keycloak，并加入了邮箱 Passcode 环节（见 USER.md §4.1 授权码生成方法）。如果某天突然失败，先用手机浏览器打开官网手动登录一次，看页面变化。
 
 ## 本地调试
 
@@ -90,7 +95,7 @@ python3 keep_alive.py --no-probe          # 跳过 WebDAV 探活
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v    # 43 用例，离线，不碰网络
+python3 -m unittest discover -s tests -v    # 63 用例，离线，不碰网络
 ```
 
 设计取舍与每类测试的对应关系见 [DESIGN.md §6](DESIGN.md)。

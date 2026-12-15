@@ -7,6 +7,17 @@ on:
   workflow_dispatch:
 
 jobs:
+  # 离线单测（不碰真实服务；失败只报警不阻塞 keep-alive）
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r requirements.txt
+      - run: python3 -m unittest discover -s tests
+
   keep-alive:
     runs-on: ubuntu-latest
     steps:
@@ -30,4 +41,8 @@ jobs:
           INFINICLOUD_WEBDAV_URL: ${{ secrets.INFINICLOUD_WEBDAV_URL }}
           INFINICLOUD_WEBDAV_USER: ${{ secrets.INFINICLOUD_WEBDAV_USER }}
           INFINICLOUD_WEBDAV_PASS: ${{ secrets.INFINICLOUD_WEBDAV_PASS }}
+          # 邮箱 Passcode 取码（2026-12 登录流程第 3 步；不配则该步报明确错误）
+          INFINICLOUD_IMAP_HOST: ${{ secrets.INFINICLOUD_IMAP_HOST }}
+          INFINICLOUD_IMAP_USER: ${{ secrets.INFINICLOUD_IMAP_USER }}
+          INFINICLOUD_IMAP_AUTH: ${{ secrets.INFINICLOUD_IMAP_AUTH }}
         run: python3 keep_alive.py

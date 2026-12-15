@@ -41,16 +41,26 @@ cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了�
           表单字段 username/password + 隐藏项 rememberMe/credentialId，
           action 带 session_code；旧版表单字段是 id/password，两者都能解析）
 ②  POST 解析出的 form action {username: 账号, password: 密码,
-        隐藏/复选字段原样保留}                       → 302 进入授权跳转链
-③  跟随 302 跳转链（≤ MAX_REDIRECTS=8 跳；链中 200 若含 password 表单
-        = 被踢回登录页；非 200/30x = 断链）
-④  GET  https://infini-cloud.net/en/modules/mypage/usage/
-        → 200 + HTML 含 "My Page / Logout / user_id / usage" 中任一标记
+         隐藏/复选字段原样保留}
+         → 302 进入授权跳转链（旧行为）
+         → 或 200 + 邮箱 Passcode 表单（kc-otp-login-form，2026-12 新增）
+③  【仅当 ② 落到 Passcode 表单】IMAP 收取账号邮箱里的验证码并回填提交
+         （IMAP 授权码 INFINICLOUD_IMAP_AUTH；10 秒轮询、最长 600 秒、
+           扫今日 INBOX 最新 6 封，只读不删）
+④  跟随 302 跳转链（≤ MAX_REDIRECTS=8 跳；链中 200 若含 password 表单
+         = 被踢回登录页；非 200/30x = 断链）
+⑤  GET  https://infini-cloud.net/en/modules/mypage/usage/
+         → 200 + HTML 含 "My Page / Logout / user_id / usage" 中任一标记
 ```
 
-**第 ④ 步是关键设计点**：前三步成功只证明"流程走通了"，被弹回登录页也算
+**第 ⑤ 步是关键设计点**：前三步成功只证明"流程走通了"，被弹回登录页也算
 302 链路完整。只有请求一个**受保护的 My Page 页面**并验证返回 HTML 特征，
 才能证明 session 真的建立了。这一步就是"验证第 ② 步是否被官方改了"的安全网。
+
+**Passcode 泛化解析**（`_find_otp_form` + `_extract_otp_code`）：第 ③ 步的表单定位与
+取码都按结构而非文案——表单里出现 `name="emailCode"` 的 input 即识别为 Passcode 表单；
+验证码优先取紧邻 passcode/verification/otp 关键词的 4–8 位数字，否则取全文唯一的
+6 位数字。邮件标题/正文改版只影响"关键词表"，不影响流程。
 
 **表单泛化解析**（`_find_login_form`）：不写死字段名。找第一个含
 `type=password` 的 `<form>`，隐藏/复选/单选/提交字段的值原样进 payload；
@@ -69,8 +79,9 @@ cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了�
 | 网络 | `LoginFailed(0)` | 1 | runner 出口 IP 被限流、DNS 抖动 | 直接重跑；持续则检查 GHA 出口 IP |
 | ① | `LoginFailed(1)` | 1 | SSO 入口变更；或登录页改版到没有 password 表单 | `SVC["sso_entry"]`；看 HTML 找新表单 |
 | ② | `LoginFailed(2)` | 1 | 凭据错；或表单加了新字段/人机验证（日志列出当前表单字段名） | 密码核对；新字段加进 payload |
-| ③ | `LoginFailed(3)` | 1 | 跳转链断（非 200/30x）、超 8 跳、或落回登录表单 | 对照官方当前流程调整 |
-| ④ | `LoginFailed(4)` | 1 | 被弹回登录页（凭据错/登录态失效） | `oauth_login` 第 4 步 marker 列表 |
+| ③ | `LoginFailed(3)` | 1 | 没配 IMAP 授权码；或 600 秒内没收到/没解析到验证码（邮件格式变、IMAP 凭据错） | USER.md §4.1 生成授权码；看日志里列出的今日邮件主题 |
+| ④ | `LoginFailed(4)` | 1 | 跳转链断（非 200/30x）、超 8 跳、或落回登录表单 | 对照官方当前流程调整 |
+| ⑤ | `LoginFailed(5)` | 1 | 被弹回登录页（凭据错/登录态失效） | `oauth_login` 第 ⑤ 步 marker 列表 |
 | WebDAV | `ProbeFailed` | 2 | 401 = 凭据错；5xx = 服务端 | `INFINICLOUD_WEBDAV_PASS` Secret / 服务端状态 |
 | 配置 | `SystemExit` | 3 | `INFINICLOUD_ACCOUNTS` 没配或格式错 | GitHub Secrets |
 
@@ -80,8 +91,10 @@ cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了�
   全部跑完再整体退出（方便一次日志看清全貌）。
 - **退出码三档**而不是全 1：区分"登录挂了"和"WebDAV 挂了"，运维时
   先看退出码就知道不用翻全部日志。
-- **第 ④ 步 unknown markers 不报错**：HTML 特征列表会过时，宁可打 WARNING
+- **第 ⑤ 步 unknown markers 不报错**：HTML 特征列表会过时，宁可打 WARNING
   人工确认，也不误杀（假阴性比假阳性代价高）。
+- **Passcode 是条件步骤**：服务端没要求时第 ③ 步直接跳过，IMAP 凭据可以不配；
+  要求了但没配则报明确错误（不会静默失败到第 ④/⑤ 步）。
 
 ## 4. 部署形态
 
@@ -118,19 +131,20 @@ GET 生效；POST（登录）不自动重试——登录成功是**恰好一次*
 |---|---|---|
 | SSO 入口 / My Page 地址 | `SVC` 表（文件顶部，集中，只有 2 项） | 步骤 ①/④ 失败 |
 | 登录表单字段（`_find_login_form` 泛化解析，通常**不用改**） | `USERNAME_FIELDS` 候选表 + 解析器 | 步骤 ② 失败且日志列出了表单字段名 |
-| 新增验证码/2FA | 步骤 ② 后返回 200 表单（`_diagnose_relogin` 会打印错误提示文字） | 先手动登录一次对比 |
-| My Page 成功标记 | `oauth_login` 第 4 步的 marker 列表 | 第 4 步打 WARNING |
+| 邮箱 Passcode 邮件格式 | `_extract_otp_code` 关键词表 + `OTP_SUBJECT_RE`/`OTP_SENDER_RE` | 第 ③ 步超时报错并列出今日邮件主题 |
+| IMAP 端点/凭据 | `INFINICLOUD_IMAP_HOST/USER/AUTH` Secrets | 第 ③ 步取码失败 |
+| My Page 成功标记 | `oauth_login` 第 ⑤ 步的 marker 列表 | 第 ⑤ 步打 WARNING |
 | WebDAV 凭据 | `INFINICLOUD_WEBDAV_*` Secrets | 探活返回 401 |
 
 **官方 2026-07-07 换过认证系统**（强制重置密码），**2026-12 又迁了 SSO
-后端（Keycloak）**，所以这个维护清单要当作常态而非一次性；泛化解析把大部分
+后端（Keycloak）**，**2026-12 又加入了邮箱 Passcode 环节**，所以这个维护清单要当作常态而非一次性；泛化解析把大部分
 改版成本降到了"看日志"级别。
 
 ## 6. 测试策略
 
 | 层 | 工具 | 覆盖 | 成本 |
 |---|---|---|---|
-| 离线单测 | `unittest` + `unittest.mock` | 43 用例：每步 200/302 分支、登录表单解析（Keycloak 版/旧版/无密码表单/相对 action）、跳转链异常、PROPFIND 状态码映射、`ACCOUNTS` 解析边界、退出码、TLS 参数 | 0（不碰网络） |
+| 离线单测 | `unittest` + `unittest.mock` | 63 用例：每步 200/302 分支、登录表单解析（Keycloak 版/旧版/无密码表单/相对 action）、Passcode 表单解析/取码正文解析/IMAP 配置、跳转链异常、PROPFIND 状态码映射、`ACCOUNTS` 解析边界、退出码、TLS 参数 | 0（不碰网络） |
 | 冒烟 | GHA manual trigger | 真实网络 + 真实账号 | 每天自动 |
 
 **单测里 mock 的是 `requests.Session`，不是 `requests` 本身**：

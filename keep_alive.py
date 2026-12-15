@@ -45,6 +45,9 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urljoin, parse_qs, urlparse
 
+import email as email_mod
+import imaplib
+from html import unescape as _html_unescape
 import requests
 from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
@@ -73,6 +76,15 @@ USER_AGENT = (
 TIMEOUT = 30          # 单请求超时（秒）
 INTER_ACCOUNT = 2    # 多账号间隔（秒）
 MAX_REDIRECTS = 8    # 302 链最大跳数（超过说明流程变了）
+OTP_MAX_ATTEMPTS = 3      # 第 3 步最多尝试几封新邮件的验证码
+OTP_POST_COOLDOWN = 60  # 被拒后先冷却再重新 POST 凭据（服务端发码有频控）
+OTP_CODE_TTL_HOURS = 12   # 只对 12 小时内的邮件取码（QQ IMAP SINCE 不可靠的保险丝）
+import datetime as _dt
+
+def _now_utc() -> _dt.datetime:
+    return _dt.datetime.now(_dt.timezone.utc)
+
+_AGE_LIMIT = _dt.timedelta(hours=OTP_CODE_TTL_HOURS)
 
 
 class LegacyTLSAdapter(HTTPAdapter):
@@ -139,7 +151,8 @@ def _find_login_form(html: str, base_url: str) -> dict | None:
         if not re.search(r'<input\b[^>]*type="password"', body, re.I):
             continue
         act = re.search(r'\saction="([^"]*)"', form_tag, re.I)
-        action = urljoin(base_url, act.group(1)) if act and act.group(1) else base_url
+        raw_action = act.group(1) if act and act.group(1) else ""
+        action = urljoin(base_url, _html_unescape(raw_action)) if raw_action else base_url
         data: dict[str, str] = {}
         uname: str | None = None
         for im in re.finditer(r"<input\b[^>]*>", body, re.I):
@@ -154,14 +167,225 @@ def _find_login_form(html: str, base_url: str) -> dict | None:
                 data[name] = ""
             elif typ in ("hidden", "checkbox", "radio", "submit", "button"):
                 vm = re.search(r'value="([^"]*)"', tag)
-                data[name] = vm.group(1) if vm else ""
+                data[name] = _html_unescape(vm.group(1)) if vm else ""
             elif uname is None and name.lower() in USERNAME_FIELDS:
                 uname = name
         if uname:
             return {"action": action, "data": data, "username": uname,
                     "password": next(k for k in data if k.lower() in ("password", "pwd"))}
     return None
+# --------------------------------------------------------------------------
+# 邮箱 Passcode：表单识别 + IMAP 拉取验证码
+# --------------------------------------------------------------------------
+OTP_CODE_FIELD = "emailCode"   # Keycloak OTP 表单里的验证码输入框名
+OTP_SUBJECT_RE = re.compile(
+    r"passcode|verification|otp|\bcode\b|infi", re.I)
+OTP_SENDER_RE = re.compile(r"infi|sso\.|teracloud", re.I)
+OTP_CODE_RE = re.compile(r"\b(\d{6})\b")
 
+
+def _find_otp_form(html: str, base_url: str) -> dict | None:
+    """找含 emailCode 输入框的表单（Keycloak 邮箱 Passcode 环节）。
+
+    返回 {"action", "data", "code_field"}；不是 OTP 页返回 None。
+    """
+    for fm in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html, re.S | re.I):
+        form_tag, body = fm.group(1), fm.group(2)
+        if not re.search(rf'name="{OTP_CODE_FIELD}"', body, re.I):
+            continue
+        act = re.search(r'\saction="([^"]*)"', form_tag, re.I)
+        raw_action = act.group(1) if act and act.group(1) else ""
+        action = urljoin(base_url, _html_unescape(raw_action)) if raw_action else base_url
+        data: dict[str, str] = {}
+        for im in re.finditer(r"<input\b[^>]*>", body, re.I):
+            tag = im.group(0)
+            nm = re.search(r'name="([^"]+)"', tag)
+            if not nm:
+                continue
+            name = nm.group(1)
+            tm = re.search(r'type="([^"]+)"', tag, re.I)
+            typ = (tm.group(1) if tm else "text").lower()
+            if typ in ("hidden", "checkbox", "radio", "submit", "button"):
+                vm = re.search(r'value="([^"]*)"', tag)
+                data[name] = _html_unescape(vm.group(1)) if vm else ""
+            else:
+                data[name] = ""
+        return {"action": action, "data": data, "code_field": OTP_CODE_FIELD}
+    return None
+
+
+@dataclass(frozen=True)
+class MailConfig:
+    host: str      # "imap.qq.com:993"
+    user: str      # IMAP 登录名（完整邮箱地址）
+    auth: str      # 邮箱授权码（不是邮箱登录密码）
+
+
+class OtpFetchFailed(Exception):
+    pass
+
+
+def load_mail(path: str = "config.json") -> MailConfig | None:
+    """IMAP 取码凭据（INFINICLOUD_IMAP_* 优先，缺省读 config.json 的 mail 段）。
+
+    只有 IMAP_AUTH 配了才算启用；未启用时服务端若要求 Passcode 会在第 3 步明确报错。
+    """
+    auth = _env("IMAP_AUTH")
+    host = _env("IMAP_HOST")
+    user = _env("IMAP_USER")
+    if auth and not user:
+        raise ValueError("配了取码授权码 INFINICLOUD_IMAP_AUTH 但没配邮箱地址"
+                         " INFINICLOUD_IMAP_USER——IMAP 无法登录取码")
+    if auth:
+        return MailConfig(host=host or "imap.qq.com:993", user=user, auth=auth)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            mail = json.load(fh).get("mail") or {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    if mail.get("auth"):
+        if not str(mail.get("user", "")):
+            raise ValueError("config.json 的 mail 段配了 auth 但没配 user——IMAP 无法登录取码")
+        return MailConfig(host=str(mail.get("host", "imap.qq.com:993")),
+                          user=str(mail["user"]), auth=str(mail["auth"]))
+    return None
+
+
+def _imap_open(mail: MailConfig):
+    """建立一条已选 INBOX 的 IMAP 连接（取码窗口内只开这一条）。"""
+    host, _, port = mail.host.partition(":")
+    conn = imaplib.IMAP4_SSL(host, int(port or 993))
+    conn.login(mail.user, mail.auth)
+    conn.select("INBOX")
+    return conn
+
+
+def _imap_newest_on(conn, count: int = 10) -> list[tuple[str, bytes]]:
+    """在既有的 IMAP 连接上取最新 count 封邮件，新→旧；返回 (subject, raw)。
+
+    全量搜索（不用 SINCE）：QQ 的 SINCE 过滤实测不可靠，且 GHA 跑在
+    UTC 时区——取码处另有 since 门禁 + 12 小时时限（_AGE_LIMIT）双保险。
+    每轮只搜索+取信，不重新登录：600 秒窗口若每 10 秒重新 login，
+    会触发 QQ 的 IMAP 登录频控（2026-12-15 实测）。
+    """
+    _, data = conn.search("UTF-8", "ALL")
+    uids = (data[0] if data and data[0] else b"").split()[-count:]
+    out: list[tuple[str, bytes]] = []
+    for uid in reversed(uids):
+        _, mdata = conn.fetch(uid, "(RFC822)")
+        if mdata and mdata[0]:
+            raw = mdata[0][1]
+            subj = email_mod.message_from_bytes(raw).get("Subject", "") or ""
+            out.append((subj, raw))
+    return out
+
+
+def _email_date(raw: bytes):
+    """解析邮件 Date 头 → aware datetime；解析失败返回 None。
+
+    QQ 邮件的 Date 头尾部带 “ (JST)” 之类的时区注释，
+    先剥掉再交给 email.utils.parsedate_to_datetime。
+    """
+    from email.utils import parsedate_to_datetime
+    try:
+        dstr = email_mod.message_from_bytes(raw).get("Date", "") or ""
+        m = re.search(
+            r"\w{3},\s+\d{1,2}\s+\w{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s*(?:[+-]\d{4}|\w{0,5})",
+            dstr)
+        dt = parsedate_to_datetime(m.group(0) if m else dstr)
+        # 部分发信方 Date 头不带时区（-0000）→ parsedate 返回 naive；
+        # 一律按 UTC 解释，否则与 aware 的 since 比较会直接 TypeError 崩掉。
+        return dt if dt.tzinfo else dt.replace(tzinfo=_dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def _extract_otp_code(raw: bytes) -> str | None:
+    """从一封邮件里抽 6 位验证码（纯函数）。
+
+    优先取紧邻 code/passcode/otp/verification 关键词的数字；
+    否则整封邮件恰有一个 6 位数字时用它。抽不到返回 None。
+    """
+    msg = email_mod.message_from_bytes(raw)
+    parts: list[str] = []
+    for part in msg.walk():
+        if part.get_content_type() in ("text/plain", "text/html"):
+            payload = part.get_payload(decode=True)
+            if payload:
+                parts.append(payload.decode(
+                    part.get_content_charset() or "utf-8", "replace"))
+    text = re.sub(r"<[^>]+>", " ", " ".join(parts))
+    for m in re.finditer(r"\b(\d{4,8})\b", text):
+        window = text[max(0, m.start() - 80):m.end() + 80].lower()
+        if any(k in window for k in ("passcode", "verification code",
+                                     "otp", "code is", "code:")):
+            return m.group(1)
+    six = OTP_CODE_RE.findall(text)
+    if len(six) == 1:
+        return six[0]
+    return None
+
+
+def fetch_otp_code(mail: MailConfig, since: _dt.datetime, wait: int = 600,
+                   interval: int = 10) -> str:
+    """轮询 INBOX 直到取到 since 之后新到的 Passcode；超时抛 OtpFetchFailed。
+
+    验证码与发起它的登录流程（flow）绑定，旧流程的码对新表单无效，
+    所以只认 since 之后（且 12 小时内）的邮件——而不是“收件箱最新的”。
+    默认窗口 600 秒：码有效期 15 分钟，而实测发码邮件的 SMTP 送达
+    可能滞后 5 分钟以上，窗口太短会“码已发出但没等到邮件”而误报失败。
+    整个窗口复用一条 IMAP 连接（每轮只搜索+取信）；中途断线自动重连一次。
+    """
+    deadline_attempts = max(1, round(wait / max(interval, 1)) + 1)
+    subjects_seen: list[str] = []
+    conn = None
+    try:
+        conn = _imap_open(mail)
+        for i in range(deadline_attempts):
+            try:
+                latest = _imap_newest_on(conn)
+            except (imaplib.IMAP4.error, OSError) as exc:
+                LOG.warning("IMAP 连接中断（%s），重连后再试", exc)
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+                conn = _imap_open(mail)
+                latest = _imap_newest_on(conn)
+            subjects_seen = [s for s, _ in latest]
+            for subj, raw in latest:  # 新→旧
+                sender = ""
+                try:
+                    sender = email_mod.message_from_bytes(raw).get("From", "") or ""
+                except Exception:
+                    pass
+                if not (OTP_SENDER_RE.search(sender) or OTP_SUBJECT_RE.search(subj)):
+                    continue
+                date = _email_date(raw)
+                if date is None or date < since or _now_utc() - date > _AGE_LIMIT:
+                    continue
+                code = _extract_otp_code(raw)
+                if code:
+                    LOG.info("Passcode 邮件命中（From: %s | Subject: %s）",
+                             sender[:60], subj[:60])
+                    return code
+                LOG.warning("命中 Passcode 邮件但抽不出 6 位码（邮件格式可能变了）: %s",
+                            subj[:60])
+            if i < deadline_attempts - 1:
+                time.sleep(interval)
+    except OtpFetchFailed:
+        raise
+    except (imaplib.IMAP4.error, OSError) as exc:
+        raise OtpFetchFailed(f"IMAP 连接/登录失败: {exc}")
+    finally:
+        if conn is not None:
+            try:
+                conn.logout()
+            except Exception:
+                pass
+    raise OtpFetchFailed(
+        f"{wait} 秒内未取到 since={since.isoformat()} 之后的 Passcode 邮件。"
+        f"收件箱主题: {subjects_seen or '(空)'}；请确认 Passcode 邮件发往的就是该 IMAP 邮箱")
 
 def _diagnose_relogin(resp, acct: Account) -> None:
     """POST 后又被弹回登录表单时，打印字段名与错误块，便于定位新挑战。"""
@@ -175,13 +399,16 @@ def _diagnose_relogin(resp, acct: Account) -> None:
                   acct.id, " / ".join(e.strip() for e in errs[:3]))
 
 
-def oauth_login(sess: requests.Session, acct: Account) -> None:
-    """执行登录（4 步）；成功静默返回，失败抛 LoginFailed(step, reason)。
+def oauth_login(sess: requests.Session, acct: Account,
+                mail: MailConfig | None = None) -> None:
+    """执行登录（5 步，第 3 步仅在服务端要求邮箱 Passcode 时发生）；
+    成功静默返回，失败抛 LoginFailed(step, reason)。
 
     步骤：[1] SSO 入口跟随 302 到登录表单页并解析表单
-          [2] POST 表单提交凭据（302 = 通过）
-          [3] 跟随 302 链（Keycloak → 门户 code 交换 → My Page）
-          [4] My Page 页面确认登录态成立
+          [2] POST 表单提交凭据（302 = 直接通过；200 + Passcode 表单 = 进第 3 步）
+          [3] IMAP 取邮箱 Passcode 并回填提交（无 Passcode 环节则跳过）
+          [4] 跟随 302 链（Keycloak → 门户 code 交换 → My Page）
+          [5] My Page 页面确认登录态成立
     """
     try:
         # [1] SSO 入口 → 跟随 302 直到登录表单页（旧 TeraCloud / 新 Keycloak 通用）
@@ -193,53 +420,84 @@ def oauth_login(sess: requests.Session, acct: Account) -> None:
         LOG.info("[%s] 登录表单 action=%s user=%s",
                  acct.id, form["action"][:80], form["username"])
 
-        # [2] 提交凭据 → 302
+        # [2]+[3] 提交凭据；Passcode 环节被拒则冷却后重新 POST（新流程→新邮件→新码）
         payload = {**form["data"], form["username"]: acct.id,
                    form["password"]: acct.password}
         if "redirect_uri" not in payload and "oauth2/auth" in form["action"]:
             payload["redirect_uri"] = LEGACY_REDIRECT_URI  # 旧端点兜底
-        r = sess.post(form["action"], data=payload,
-                      allow_redirects=False, timeout=TIMEOUT)
-        if r.status_code in (301, 302):
-            loc = r.headers.get("Location")
-            if not loc:
-                raise LoginFailed(2, "302 缺少 Location 头")
-        else:
-            _diagnose_relogin(r, acct)
-            raise LoginFailed(2, f"提交登录表单期望 [302]，实际 {r.status_code}"
-                                 f"（凭据被拒或官方加了新环节）")
-
-        # [3] 跟随 302 链直到最终 200
+        attempt = 0
+        while True:
+            attempt += 1
+            if attempt > OTP_MAX_ATTEMPTS:
+                _diagnose_relogin(r, acct)
+                raise LoginFailed(3, f"{OTP_MAX_ATTEMPTS} 次凭据/Passcode 尝试均未通过"
+                                      "——凭据可能已失效或流程又变了")
+            if attempt > 1:
+                time.sleep(OTP_POST_COOLDOWN)  # 发码有频控，冷却再试
+            t0 = _now_utc()
+            r = sess.post(form["action"], data=payload,
+                          allow_redirects=False, timeout=TIMEOUT)
+            if r.status_code in (301, 302):
+                loc = r.headers.get("Location")
+                if not loc:
+                    raise LoginFailed(2, "302 缺少 Location 头")
+                break
+            otp = _find_otp_form(r.text, r.url) if r.status_code == 200 else None
+            if not otp:
+                _diagnose_relogin(r, acct)
+                raise LoginFailed(2, f"提交登录表单期望 [302]，实际 {r.status_code}"
+                                      "（凭据被拒或官方加了新环节）")
+            if mail is None:
+                raise LoginFailed(3, "服务端要求邮箱 Passcode，但未配置 IMAP 取码凭据"
+                                      "（INFINICLOUD_IMAP_AUTH，QQ 邮箱授权码，见 USER.md §4.1）")
+            LOG.info("[%s] 登录进入邮箱 Passcode 环节（第 %d 次），IMAP 等新邮件取码…",
+                     acct.id, attempt)
+            try:
+                code = fetch_otp_code(mail, since=t0)
+            except OtpFetchFailed as exc:
+                raise LoginFailed(3, f"取 Passcode 失败: {exc}") from exc
+            LOG.info("[%s] 已取到 Passcode，提交中", acct.id)
+            r = sess.post(otp["action"],
+                          data={**otp["data"], otp["code_field"]: code},
+                          allow_redirects=False, timeout=TIMEOUT)
+            if r.status_code in (301, 302):
+                loc = r.headers.get("Location")
+                if not loc:
+                    raise LoginFailed(3, "Passcode 提交后 302 缺少 Location 头")
+                break
+            LOG.warning("[%s] Passcode 被拒（第 %d 次）", acct.id, attempt)
+        
+        # [4] 跟随 302 链直到最终 200
         for _ in range(MAX_REDIRECTS):
             r = sess.get(loc, allow_redirects=False, timeout=TIMEOUT)
             if r.status_code in (301, 302):
                 loc = r.headers.get("Location")
                 if not loc:
-                    raise LoginFailed(3, "重定向缺少 Location 头")
+                    raise LoginFailed(4, "重定向缺少 Location 头")
                 continue
             if r.status_code == 200:
                 if _find_login_form(r.text, r.url):
                     _diagnose_relogin(r, acct)
-                    raise LoginFailed(3, "302 链终点仍是登录表单（新挑战/凭据问题）")
+                    raise LoginFailed(4, "302 链终点仍是登录表单（新挑战/凭据问题）")
                 break
-            raise LoginFailed(3, f"302 链返回 {r.status_code}")
+            raise LoginFailed(4, f"302 链返回 {r.status_code}")
         else:
-            raise LoginFailed(3, f"302 超过 {MAX_REDIRECTS} 跳（登录流程可能已变）")
+            raise LoginFailed(4, f"302 超过 {MAX_REDIRECTS} 跳（登录流程可能已变）")
 
-        # [4] My Page 确认登录态
+        # [5] My Page 确认登录态
         r = sess.get(SVC["mypage"], timeout=TIMEOUT)
-        _expect(r, (200,), 4, "My Page")
+        _expect(r, (200,), 5, "My Page")
         body = r.text
         if "Logout" in body or "My Page" in body:
             return
         if "Login" in body and "User ID" in body:
-            raise LoginFailed(4, "被弹回登录页（凭据错误或登录态失效）")
+            raise LoginFailed(5, "被弹回登录页（凭据错误或登录态失效）")
         LOG.warning("[%s] My Page HTML 未命中预期标记，建议人工确认", acct.id)
     except requests.exceptions.RequestException as exc:
         raise LoginFailed(0, f"网络异常: {exc}") from exc
-# --------------------------------------------------------------------------
-# WebDAV 探活（只读 PROPFIND，不产生任何文件变更）
-# --------------------------------------------------------------------------
+
+
+
 class ProbeFailed(Exception):
     pass
 
@@ -340,6 +598,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     accounts = load_accounts(args.config, args.accounts)
+    mail_cfg = load_mail(args.config)
 
     if args.list:
         if not accounts:
@@ -357,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     for i, acct in enumerate(accounts):
         LOG.info("[%s] 登录保活（%d/%d）", acct.id, i + 1, len(accounts))
         try:
-            oauth_login(new_session(), acct)
+            oauth_login(new_session(), acct, mail_cfg)
             LOG.info("[%s] ✓ 登录成功，账号已保活", acct.id)
         except LoginFailed as exc:
             LOG.error("[%s] ✗ 第 %d 步失败: %s", acct.id, exc.step, exc)

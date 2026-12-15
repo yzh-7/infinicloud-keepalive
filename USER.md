@@ -35,6 +35,9 @@ git push -u origin main
 | `INFINICLOUD_WEBDAV_URL` | `https://xxx.infini-cloud.net/xxx/`（Apps Connection 页面给的 WebDAV 根地址） | 可选 |
 | `INFINICLOUD_WEBDAV_USER` | WebDAV 用户名 | 可选 |
 | `INFINICLOUD_WEBDAV_PASS` | WebDAV 密码（可能与账号密码不同） | 可选 |
+| `INFINICLOUD_IMAP_AUTH` | QQ 邮箱授权码（16 位，不是邮箱登录密码，生成方法见 §4.1） | ✅ 需要邮箱 Passcode 时必填 |
+| `INFINICLOUD_IMAP_USER` | IMAP 登录名（默认 = 完整邮箱地址，不填也行） | 可选 |
+| `INFINICLOUD_IMAP_HOST` | 默认 `imap.qq.com:993`，非 QQ 邮箱才填 | 可选 |
 
 所有 Secrets 统一带 `INFINICLOUD_` 前缀，方便这个仓库将来再放别的服务的
 Secrets 时按前缀分区。只填 `INFINICLOUD_ACCOUNTS` 也能用：那时只做登录保活，
@@ -80,7 +83,8 @@ config.json 格式：
 ```json
 {
   "accounts": [{"id": "a@x.com", "password": "1"}],
-  "webdav": {"url": "https://...", "user": "a", "password": "1"}
+  "webdav": {"url": "https://...", "user": "a", "password": "1"},
+  "mail": {"host": "imap.qq.com:993", "user": "a@x.com", "auth": "授权码"}
 }
 ```
 
@@ -99,6 +103,20 @@ python3 -m unittest discover -s tests -v
 **凭据在哪拿**：登录官网 → My Page → **Apps Connection** 页面，会列出
 WebDAV 的 URL / 用户名 / 密码（密码可能与账号密码不同，也可以自己改）。
 
+## 4.1 邮箱 Passcode：IMAP 取码凭据
+
+**2026-12 起**，InfiniCLOUD 登录在提交账号密码后可能弹出**邮箱 Passcode** 环节
+（Keycloak OTP，验证码发到账号邮箱）。脚本通过 IMAP 自动收取这封邮件并回填：
+
+1. 登录 QQ 邮箱（mail.qq.com）
+2. **设置 → 账户 → POP3/IMAP/SMTP 服务 → 开启 IMAP 服务**（需短信验证）
+3. 点击「生成授权码」，得到一个 **16 位授权码**（不是 QQ 密码，也不是邮箱登录密码）
+4. 把它填进 `INFINICLOUD_IMAP_AUTH`（本地则写 config.json 的 `mail.auth`）
+
+取码行为：登录脚本每 10 秒扫一次今天 INBOX 里最新 6 封邮件（按发件人/主题匹配
+InfiniCLOUD），最长等 600 秒；**整个窗口复用一条 IMAP 连接**（每 10 秒只重新搜索取信、不重新登录——QQ 对 IMAP 登录有频控，每轮都登录会把自己限死）；只读 INBOX，不删邮件。未配置授权码时，若服务端要求
+Passcode，脚本会在第 3 步报明确错误并退出 1。
+
 ## 5. 排障
 
 ### 5.1 按退出码
@@ -109,20 +127,16 @@ WebDAV 的 URL / 用户名 / 密码（密码可能与账号密码不同，也可
 | 2 | 登录成功但 WebDAV 探活失败 | 401 → `INFINICLOUD_WEBDAV_PASS` 填错；5xx/超时 → 服务端或网络 |
 | 3 | 配置错误 | `INFINICLOUD_ACCOUNTS` Secret 没配或格式不对（必须是 `id:password`） |
 
-### 5.2 按失败步骤（日志会打印 `第 N 步`，当前 4 步）
+### 5.2 按失败步骤（日志会打印 `第 N 步`，当前 5 步，第 3 步仅在服务端要求邮箱 Passcode 时发生）
 
 | 步骤 | 现象 | 可能原因 |
 |:--:|---|---|
 | 1 | SSO 入口没落到登录表单页 | SSO 入口地址变了；或登录页改版到没有 password 表单（看 HTML） |
-| 2 | POST 表单后没拿到 302 | 密码错；或表单加了新字段/人机验证（日志会列出当前表单字段名，对着加） |
-| 3 | 302 跳转链异常 | 跳转中断（非 200/30x）、超过 8 跳、或又落回登录表单 |
-| 4 | 被弹回登录页 | 凭据错误或登录态没建立 |
+| 2 | POST 表单后既没拿到 302 也没进 Passcode 页 | 密码错；或表单加了新字段/人机验证（日志会列出当前表单字段名，对着加） |
+| 3 | 邮箱 Passcode 环节失败 | ① 没配 `INFINICLOUD_IMAP_AUTH`（或配了 AUTH 没配 USER——启动时即报「配了取码授权码…但没配邮箱地址」）；② 600 秒内没等到**新**验证码邮件——发码邮件的 SMTP 送达可能滞后 5 分钟以上（码本身 15 分钟有效，窗口已预留）；若此前短时间反复请求过码，服务端也可能暂时不新发，冷却一段时间再重跑；③ 邮件格式变了、或 IMAP 凭据错（日志会列出收件箱主题） |
+| 4 | 302 跳转链异常 | 跳转中断（非 200/30x）、超过 8 跳、或又落回登录表单 |
+| 5 | 被弹回登录页 | 凭据错误或登录态没建立 |
 | 0 | 网络异常 | 偶发网络问题（重试后仍失败）；GHA runner 出口 IP 被限流 |
-
-登录表单是**运行时泛化解析**的（2026-12 SSO 迁到 Keycloak 后字段名从
-`id` 变成 `username`，脚本无需改代码即跟随）。任何一步持续失败时，修复点
-集中在 `keep_alive.py` 顶部的 **SVC 事实表**（端点）和 `oauth_login` 的标记
-判断，见 [DESIGN.md §5](DESIGN.md)。
 
 ### 5.3 常见疑问
 
@@ -134,8 +148,7 @@ WebDAV 的 URL / 用户名 / 密码（密码可能与账号密码不同，也可
   每天 1 次是温和的。多账号之间脚本自动间隔 2 秒。
 - **密码安全？** 密码只存在于 GitHub Secrets（加密）和本地 gitignore 的
   config.json 里，仓库文件本身可以完全公开。
-- **官方 2026-07-07 换过认证系统**（强制重置密码），**2026-12 SSO 又迁到了
-  Keycloak**（`sso.infinicloud.com`）。如果某天突然全挂，优先怀疑服务端流程又变了；
+- **官方 2026-07-07 换过认证系统**（强制重置密码），**2026-12 SSO 迁到了 Keycloak**，并在 12 月加入了**邮箱 Passcode** 环节（见 §4.1）（`sso.infinicloud.com`）。如果某天突然全挂，优先怀疑服务端流程又变了；
   好在登录表单是运行时解析的，字段名变化（如 `id`→`username`）脚本会自动跟随。
 
 ## 6. 日常运维节奏
