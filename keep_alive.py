@@ -6,9 +6,10 @@ infinicloud-keepalive — InfiniCLOUD 自动保活（独立实现）
 模拟一次浏览器登录，制造真实的登录活动；可选再发一次 WebDAV 只读探活
 （PROPFIND），作为额外的存储使用痕迹。
 
-流程说明：登录是 5 步 OAuth2 网页流程。端点与表单字段是服务端的客观行为
-（参考过公开逆向资料），本文件的代码结构与实现为独立重写，不复用原
-仓库的任何代码片段。
+流程说明：登录流程的端点与表单字段是服务端的客观行为。2026-12 起官方 SSO
+已迁移到 Keycloak（sso.infinicloud.com/realms/one），登录表单的 action、
+隐藏字段、用户名字段名均在运行时从登录页解析，不再硬编码——官方再改版时
+通常零改动，只有 SSO 入口 / My Page 地址变化才需要改 SVC 表。
 
 用法:
   INFINICLOUD_ACCOUNTS="id:pass,id2:pass2" python3 keep_alive.py
@@ -42,27 +43,28 @@ import ssl
 import sys
 import time
 from dataclasses import dataclass
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urljoin, parse_qs, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+from requests.packages.urllib3.util.retry import Retry
 
 LOG = logging.getLogger("keepalive")
 
 # --------------------------------------------------------------------------
-# 服务端事实表：官方改版时只需要改这里
+# 服务端事实表：官方改版时只需要改这里（登录表单细节已改为运行时解析）
 # --------------------------------------------------------------------------
 SVC = {
     "sso_entry": "https://infini-cloud.net/en/modules/teracloudsso/",
-    "oauth_post": "https://login.infini-cloud.net/oauth2/auth",
     "mypage": "https://infini-cloud.net/en/modules/mypage/usage/",
-    "client_id": "2c72d12dd58e4b4fb546589bc7003d93",
-    "redirect_uri": (
-        "https://infini-cloud.net/en/modules/teracloudsso/authorize"
-        "?return=https://infini-cloud.net/en/modules/mypage/usage/"
-    ),
 }
+
+# 旧版 TeraCloud SSO 登录 POST 到 /oauth2/auth 时需要 redirect_uri 字段，
+# 新 Keycloak 表单自带（或不需要）。仅在表单没解析到它时兜底。
+LEGACY_REDIRECT_URI = (
+    "https://infini-cloud.net/en/modules/teracloudsso/authorize"
+    "?return=https://infini-cloud.net/en/modules/mypage/usage/"
+)
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -70,6 +72,7 @@ USER_AGENT = (
 )
 TIMEOUT = 30          # 单请求超时（秒）
 INTER_ACCOUNT = 2    # 多账号间隔（秒）
+MAX_REDIRECTS = 8    # 302 链最大跳数（超过说明流程变了）
 
 
 class LegacyTLSAdapter(HTTPAdapter):
@@ -115,76 +118,125 @@ class LoginFailed(Exception):
         self.step = step
 
 
-def _expect(resp, expected, step, what):
+def _expect(resp, expected, step: int, what: str):
     """断言状态码；不符则上抛带步骤号的 LoginFailed。"""
     if resp.status_code not in expected:
         raise LoginFailed(step, f"{what} 期望 {sorted(expected)}，实际 {resp.status_code}")
 
 
-def _pull_state(resp) -> str | None:
-    """登录页的 state：优先在最终 URL query，其次藏在 HTML 表单里。"""
-    qs = parse_qs(urlparse(resp.url).query)
-    state = qs.get("state", [None])[0]
-    if state:
-        return state
-    m = re.search(r'name="state"\s+value="([^"]+)"', resp.text)
-    return m.group(1) if m else None
+# 用户名候选字段名（按新→旧顺序）
+USERNAME_FIELDS = ("username", "id", "user_name", "user", "login")
+
+
+def _find_login_form(html: str, base_url: str) -> dict | None:
+    """在页面里找含密码输入框的表单。
+
+    返回 {"action": 绝对 URL, "data": {隐藏/复选框字段: 值},
+          "username": 字段名, "password": 字段名}；找不到返回 None。
+    """
+    for fm in re.finditer(r"<form\b([^>]*)>(.*?)</form>", html, re.S | re.I):
+        form_tag, body = fm.group(1), fm.group(2)
+        if not re.search(r'<input\b[^>]*type="password"', body, re.I):
+            continue
+        act = re.search(r'\saction="([^"]*)"', form_tag, re.I)
+        action = urljoin(base_url, act.group(1)) if act and act.group(1) else base_url
+        data: dict[str, str] = {}
+        uname: str | None = None
+        for im in re.finditer(r"<input\b[^>]*>", body, re.I):
+            tag = im.group(0)
+            nm = re.search(r'name="([^"]+)"', tag)
+            if not nm:
+                continue
+            name = nm.group(1)
+            tm = re.search(r'type="([^"]+)"', tag, re.I)
+            typ = (tm.group(1) if tm else "text").lower()
+            if typ == "password":
+                data[name] = ""
+            elif typ in ("hidden", "checkbox", "radio", "submit", "button"):
+                vm = re.search(r'value="([^"]*)"', tag)
+                data[name] = vm.group(1) if vm else ""
+            elif uname is None and name.lower() in USERNAME_FIELDS:
+                uname = name
+        if uname:
+            return {"action": action, "data": data, "username": uname,
+                    "password": next(k for k in data if k.lower() in ("password", "pwd"))}
+    return None
+
+
+def _diagnose_relogin(resp, acct: Account) -> None:
+    """POST 后又被弹回登录表单时，打印字段名与错误块，便于定位新挑战。"""
+    names = re.findall(r'<input\b[^>]*name="([^"]+)"', resp.text)
+    errs = re.findall(
+        r'<div[^>]*class="[^"]*(?:error|alert|danger)[^"]*"[^>]*>\s*([^<]{1,120})',
+        resp.text, re.I)
+    LOG.error("[%s] 重新弹出的登录表单字段: %s", acct.id, names or "(无)")
+    if errs:
+        LOG.error("[%s] 页面错误块: %s",
+                  acct.id, " / ".join(e.strip() for e in errs[:3]))
 
 
 def oauth_login(sess: requests.Session, acct: Account) -> None:
-    """执行 5 步登录；成功静默返回，失败抛 LoginFailed(step, reason)。"""
+    """执行登录（4 步）；成功静默返回，失败抛 LoginFailed(step, reason)。
+
+    步骤：[1] SSO 入口跟随 302 到登录表单页并解析表单
+          [2] POST 表单提交凭据（302 = 通过）
+          [3] 跟随 302 链（Keycloak → 门户 code 交换 → My Page）
+          [4] My Page 页面确认登录态成立
+    """
     try:
-        # [1] SSO 入口 → 302 指向登录服务器
-        r = sess.get(SVC["sso_entry"], allow_redirects=False, timeout=TIMEOUT)
-        _expect(r, (302,), 1, "SSO 入口")
-        page = r.headers.get("Location")
-        if not page:
-            raise LoginFailed(1, "302 缺少 Location 头")
+        # [1] SSO 入口 → 跟随 302 直到登录表单页（旧 TeraCloud / 新 Keycloak 通用）
+        r = sess.get(SVC["sso_entry"], timeout=TIMEOUT)
+        _expect(r, (200,), 1, "SSO 入口 → 登录页")
+        form = _find_login_form(r.text, r.url)
+        if not form:
+            raise LoginFailed(1, "登录页未找到含密码框的表单（页面结构可能已变）")
+        LOG.info("[%s] 登录表单 action=%s user=%s",
+                 acct.id, form["action"][:80], form["username"])
 
-        # [2] 登录页 → 解析 state
-        r = sess.get(page, timeout=TIMEOUT)
-        _expect(r, (200,), 2, "登录页")
-        state = _pull_state(r)
-        if not state:
-            raise LoginFailed(2, "未取到 state（登录页结构可能已变）")
+        # [2] 提交凭据 → 302
+        payload = {**form["data"], form["username"]: acct.id,
+                   form["password"]: acct.password}
+        if "redirect_uri" not in payload and "oauth2/auth" in form["action"]:
+            payload["redirect_uri"] = LEGACY_REDIRECT_URI  # 旧端点兜底
+        r = sess.post(form["action"], data=payload,
+                      allow_redirects=False, timeout=TIMEOUT)
+        if r.status_code in (301, 302):
+            loc = r.headers.get("Location")
+            if not loc:
+                raise LoginFailed(2, "302 缺少 Location 头")
+        else:
+            _diagnose_relogin(r, acct)
+            raise LoginFailed(2, f"提交登录表单期望 [302]，实际 {r.status_code}"
+                                 f"（凭据被拒或官方加了新环节）")
 
-        # [3] 提交凭据 → 302 授权跳转
-        r = sess.post(SVC["oauth_post"], data={
-            "id": acct.id,
-            "password": acct.password,
-            "ui_locale": "",
-            "response_type": "code",
-            "client_id": SVC["client_id"],
-            "state": state,
-            "redirect_uri": SVC["redirect_uri"],
-            "scope": "all",
-        }, allow_redirects=False, timeout=TIMEOUT)
-        if r.status_code != 302:
-            # 诊断：200 时正文往往写明真实原因（凭据被拒 / 弹回登录表单 / 验证码）
-            excerpt = " ".join(r.text[:400].split())
-            LOG.error("[%s] step3 正文片段: %s", acct.id, excerpt[:300] or "(空)")
-            raise LoginFailed(3, f"POST /oauth2/auth 期望 [302]，实际 {r.status_code}")
-        authorize = r.headers.get("Location")
-        if not authorize:
-            raise LoginFailed(3, "302 缺少 Location 头")
+        # [3] 跟随 302 链直到最终 200
+        for _ in range(MAX_REDIRECTS):
+            r = sess.get(loc, allow_redirects=False, timeout=TIMEOUT)
+            if r.status_code in (301, 302):
+                loc = r.headers.get("Location")
+                if not loc:
+                    raise LoginFailed(3, "重定向缺少 Location 头")
+                continue
+            if r.status_code == 200:
+                if _find_login_form(r.text, r.url):
+                    _diagnose_relogin(r, acct)
+                    raise LoginFailed(3, "302 链终点仍是登录表单（新挑战/凭据问题）")
+                break
+            raise LoginFailed(3, f"302 链返回 {r.status_code}")
+        else:
+            raise LoginFailed(3, f"302 超过 {MAX_REDIRECTS} 跳（登录流程可能已变）")
 
-        # [4] 跟随授权跳转
-        r = sess.get(authorize, allow_redirects=False, timeout=TIMEOUT)
-        _expect(r, (302,), 4, "OAuth 授权跳转")
-
-        # [5] My Page 确认登录态
+        # [4] My Page 确认登录态
         r = sess.get(SVC["mypage"], timeout=TIMEOUT)
-        _expect(r, (200,), 5, "My Page")
+        _expect(r, (200,), 4, "My Page")
         body = r.text
         if "Logout" in body or "My Page" in body:
             return
         if "Login" in body and "User ID" in body:
-            raise LoginFailed(5, "被弹回登录页（凭据错误或登录态失效）")
+            raise LoginFailed(4, "被弹回登录页（凭据错误或登录态失效）")
         LOG.warning("[%s] My Page HTML 未命中预期标记，建议人工确认", acct.id)
     except requests.exceptions.RequestException as exc:
         raise LoginFailed(0, f"网络异常: {exc}") from exc
-
-
 # --------------------------------------------------------------------------
 # WebDAV 探活（只读 PROPFIND，不产生任何文件变更）
 # --------------------------------------------------------------------------

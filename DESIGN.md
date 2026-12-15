@@ -32,22 +32,32 @@ WebDAV 探活只会 401，而 401 不会刷新 session。
 **结论**：保活的原子动作是**一次完整的 OAuth2 登录流程**（产生新 session
 cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了才算完整保活。
 
-登录流程（基于公开逆向资料整理的**服务端事实**，代码里的 `SVC` 表即来源）：
+登录流程（**服务端事实**；`SVC` 表只集中存放"入口"级端点，表单细节运行时解析）：
 
 ```
-①  GET  https://login.infini-cloud.net/en/modules/teracloudsso/   → 302（拿 SSO 上下文）
-②  GET  Location（/oauth2/authorize?client_id=...）                → 200 登录页（拿 state）
-③  POST /oauth2/login/  {client_id, state, user_name, password,
-                         response_type=code, scope=all,
-                         redirect_uri=https://infini-cloud.net}    → 302 授权跳转
-④  GET  Location                                                 → 302 跳 My Page
-⑤  GET  https://infini-cloud.net/en/modules/mypage/usage/        → 200 + HTML 含
-      "My Page / Logout / user_id / usage" 中任一标记（确认登录态真成立）
+①  GET  https://infini-cloud.net/en/modules/teracloudsso/（跟随 302）
+        → 200 登录表单页
+        （2026-12 起 SSO 后端为 Keycloak：sso.infinicloud.com/realms/one；
+          表单字段 username/password + 隐藏项 rememberMe/credentialId，
+          action 带 session_code；旧版表单字段是 id/password，两者都能解析）
+②  POST 解析出的 form action {username: 账号, password: 密码,
+        隐藏/复选字段原样保留}                       → 302 进入授权跳转链
+③  跟随 302 跳转链（≤ MAX_REDIRECTS=8 跳；链中 200 若含 password 表单
+        = 被踢回登录页；非 200/30x = 断链）
+④  GET  https://infini-cloud.net/en/modules/mypage/usage/
+        → 200 + HTML 含 "My Page / Logout / user_id / usage" 中任一标记
 ```
 
-**第 ⑤ 步是关键设计点**：前三步成功只证明"流程走通了"，被弹回登录页也算
+**第 ④ 步是关键设计点**：前三步成功只证明"流程走通了"，被弹回登录页也算
 302 链路完整。只有请求一个**受保护的 My Page 页面**并验证返回 HTML 特征，
-才能证明 session 真的建立了。这一步就是"验证第 ③ 步是否被官方改了"的安全网。
+才能证明 session 真的建立了。这一步就是"验证第 ② 步是否被官方改了"的安全网。
+
+**表单泛化解析**（`_find_login_form`）：不写死字段名。找第一个含
+`type=password` 的 `<form>`，隐藏/复选/单选/提交字段的值原样进 payload；
+用户名/密码字段名在候选表（`USERNAME_FIELDS`、`password`）里匹配，匹配不到
+就报"表单改版"并列出当前输入框名——适配时只看日志，不用翻代码。
+2026-12 的 Keycloak 迁移（`id`→`username`、新 SSO 域、新隐藏字段）就是靠
+这个机制**零代码**跟上的。
 
 ## 3. 异常路径矩阵
 
@@ -57,11 +67,10 @@ cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了�
 | 失败点 | 异常 | 退出码 | 典型原因 | 修复点 |
 |:--:|---|:--:|---|---|
 | 网络 | `LoginFailed(0)` | 1 | runner 出口 IP 被限流、DNS 抖动 | 直接重跑；持续则检查 GHA 出口 IP |
-| ① | `LoginFailed(1)` | 1 | 官方 SSO 入口变更 | `SVC["sso_entry"]` |
-| ② | `LoginFailed(2)` | 1 | 登录页 HTML 结构变更（拿不到 state） | `_pull_state` |
-| ③ | `LoginFailed(3)` | 1 | 凭据错；或官方加了验证码/新表单字段 | `oauth_login` 的 post_form |
-| ④ | `LoginFailed(4)` | 1 | OAuth 授权端点变更 | `SVC["authorize_url"]` |
-| ⑤ | `LoginFailed(5)` | 1 | 被弹回登录页（凭据错/登录态失效） | `oauth_login` 步骤 5 的 marker 列表 |
+| ① | `LoginFailed(1)` | 1 | SSO 入口变更；或登录页改版到没有 password 表单 | `SVC["sso_entry"]`；看 HTML 找新表单 |
+| ② | `LoginFailed(2)` | 1 | 凭据错；或表单加了新字段/人机验证（日志列出当前表单字段名） | 密码核对；新字段加进 payload |
+| ③ | `LoginFailed(3)` | 1 | 跳转链断（非 200/30x）、超 8 跳、或落回登录表单 | 对照官方当前流程调整 |
+| ④ | `LoginFailed(4)` | 1 | 被弹回登录页（凭据错/登录态失效） | `oauth_login` 第 4 步 marker 列表 |
 | WebDAV | `ProbeFailed` | 2 | 401 = 凭据错；5xx = 服务端 | `INFINICLOUD_WEBDAV_PASS` Secret / 服务端状态 |
 | 配置 | `SystemExit` | 3 | `INFINICLOUD_ACCOUNTS` 没配或格式错 | GitHub Secrets |
 
@@ -71,7 +80,7 @@ cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了�
   全部跑完再整体退出（方便一次日志看清全貌）。
 - **退出码三档**而不是全 1：区分"登录挂了"和"WebDAV 挂了"，运维时
   先看退出码就知道不用翻全部日志。
-- **第 ⑤ 步 unknown markers 不报错**：HTML 特征列表会过时，宁可打 WARNING
+- **第 ④ 步 unknown markers 不报错**：HTML 特征列表会过时，宁可打 WARNING
   人工确认，也不误杀（假阴性比假阳性代价高）。
 
 ## 4. 部署形态
@@ -107,20 +116,21 @@ GET 生效；POST（登录）不自动重试——登录成功是**恰好一次*
 
 | 会变的东西 | 在代码里的位置 | 怎么发现它变了 |
 |---|---|---|
-| SSO 入口 / authorize URL / client_id | `SVC` 表（文件顶部，集中） | 步骤 1/2/4 失败 |
-| 登录表单字段名 | `oauth_login` 的 `post_form` | 步骤 3 失败 + 弹回登录页 |
-| My Page 成功标记 | `oauth_login` 步骤 5 的 `markers` 列表 | 第 5 步打 WARNING |
-| WebDAV 凭据 | `INFINICLOUD_WEBDAV_*` Secrets | 步骤 0 返回 401 |
-| 新增验证码/2FA | 步骤 3 后弹回登录页或返回 200 表单 | 先手动登录一次对比 |
+| SSO 入口 / My Page 地址 | `SVC` 表（文件顶部，集中，只有 2 项） | 步骤 ①/④ 失败 |
+| 登录表单字段（`_find_login_form` 泛化解析，通常**不用改**） | `USERNAME_FIELDS` 候选表 + 解析器 | 步骤 ② 失败且日志列出了表单字段名 |
+| 新增验证码/2FA | 步骤 ② 后返回 200 表单（`_diagnose_relogin` 会打印错误提示文字） | 先手动登录一次对比 |
+| My Page 成功标记 | `oauth_login` 第 4 步的 marker 列表 | 第 4 步打 WARNING |
+| WebDAV 凭据 | `INFINICLOUD_WEBDAV_*` Secrets | 探活返回 401 |
 
-**官方 2026-07-07 换过认证系统**（强制重置密码），所以这个维护清单要
-当作常态而非一次性。
+**官方 2026-07-07 换过认证系统**（强制重置密码），**2026-12 又迁了 SSO
+后端（Keycloak）**，所以这个维护清单要当作常态而非一次性；泛化解析把大部分
+改版成本降到了"看日志"级别。
 
 ## 6. 测试策略
 
 | 层 | 工具 | 覆盖 | 成本 |
 |---|---|---|---|
-| 离线单测 | `unittest` + `unittest.mock` | 40 用例：每一步的 200/302 分支、state 提取、PROPFIND 状态码映射、`ACCOUNTS` 解析边界、退出码、TLS 参数 | 0（不碰网络） |
+| 离线单测 | `unittest` + `unittest.mock` | 43 用例：每步 200/302 分支、登录表单解析（Keycloak 版/旧版/无密码表单/相对 action）、跳转链异常、PROPFIND 状态码映射、`ACCOUNTS` 解析边界、退出码、TLS 参数 | 0（不碰网络） |
 | 冒烟 | GHA manual trigger | 真实网络 + 真实账号 | 每天自动 |
 
 **单测里 mock 的是 `requests.Session`，不是 `requests` 本身**：

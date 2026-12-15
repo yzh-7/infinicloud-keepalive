@@ -40,22 +40,41 @@ class FakeResp:
         self.url = url
 
 
-def success_session(page_url="https://login.infini-cloud.net/oauth2/authorize"):
-    """五步全通过的 mock session。
+# 登录表单页（Keycloak 风格，与 2026-12 线上实测一致）
+FORM_HTML = """<html><body>
+<form id="kc-form-login" action="https://sso.infinicloud.com/realms/one/login-actions/authenticate?session_code=abc123">
+<input type="text" name="username" value="...">
+<input type="password" name="password">
+<input type="checkbox" name="rememberMe" value="">
+<input type="hidden" name="credentialId" value="">
+</form></body></html>"""
 
-    返回 (sess, responses)：responses 是 get 调用的响应表（按调用顺序），
-    失败用例取子表改第 N 项即可（mock 消费 side_effect 后不能再下标访问）。
-    get 共 4 次：[1] SSO 入口、[2] 登录页、[4] 授权跳转、[5] My Page。
+FORM_PAGE_URL = "https://sso.infinicloud.com/realms/one/protocol/openid-connect/auth?state=s1"
+CHAIN_302 = "https://infini-cloud.net/en/modules/teracloudsso/authorize?code=c1&state=s1"
+FINAL_200 = "https://infini-cloud.net/en/modules/mypage/usage/"
+
+
+def form_page(url=FORM_PAGE_URL):
+    return FakeResp(200, url=url, text=FORM_HTML)
+
+
+def success_session():
+    """新流程全通过的 mock session。
+
+    返回 (sess, responses)：responses 是 get 调用的响应表（按调用顺序）。
+    get 共 4 次：[0] SSO 入口→登录表单页、[1] 302 链第一跳、
+                 [2] 302 链终点（无表单的 200）、[3] 第 4 步 My Page。
+    post 1 次：提交登录表单 → 302 到 302 链起点。
     """
     responses = [
-        FakeResp(302, headers={"Location": page_url}),       # [1]
-        FakeResp(200, url=f"{page_url}?state=state-1"),      # [2]
-        FakeResp(302),                                       # [4]
-        FakeResp(200, text="<html>My Page / Logout</html>"),  # [5]
+        form_page(),
+        FakeResp(302, headers={"Location": CHAIN_302}),
+        FakeResp(200, url=FINAL_200, text="<html>ok</html>"),
+        FakeResp(200, text="<html>My Page / Logout</html>"),
     ]
     sess = mock.Mock()
     sess.get.side_effect = list(responses)
-    sess.post.return_value = FakeResp(302, headers={"Location": "https://auth/ok"})
+    sess.post.return_value = FakeResp(302, headers={"Location": CHAIN_302})
     return sess, responses
 
 
@@ -64,74 +83,86 @@ class TestOauthLogin(unittest.TestCase):
     def setUp(self):
         self.acct = Account("user@example.com", "hunter2")
 
-    def test_success_posts_expected_form_fields(self):
+    def test_success_posts_expected_payload(self):
         sess, _ = success_session()
         keep_alive.oauth_login(sess, self.acct)  # 不应抛异常
 
         args, kw = sess.post.call_args
-        self.assertEqual(args[0], SVC["oauth_post"])
+        self.assertEqual(args[0],
+                         "https://sso.infinicloud.com/realms/one/"
+                         "login-actions/authenticate?session_code=abc123")
         data = kw["data"]
-        self.assertEqual(data["id"], "user@example.com")
+        self.assertEqual(data["username"], "user@example.com")
         self.assertEqual(data["password"], "hunter2")
-        self.assertEqual(data["client_id"], SVC["client_id"])
-        self.assertEqual(data["state"], "state-1")
-        self.assertEqual(data["response_type"], "code")
-        self.assertEqual(data["scope"], "all")
-        self.assertEqual(data["redirect_uri"], SVC["redirect_uri"])
+        # 隐藏/复选框字段原样保留（session_code 在 action 里，不在 payload）
+        self.assertEqual(data["rememberMe"], "")
+        self.assertEqual(data["credentialId"], "")
         self.assertEqual(kw["allow_redirects"], False)
         self.assertEqual(kw["timeout"], TIMEOUT)
+        # 第 4 步请求了 My Page
+        self.assertEqual(sess.get.call_args_list[3][0][0], SVC["mypage"])
 
     def test_success_first_request_hits_sso_entry(self):
         sess, _ = success_session()
         keep_alive.oauth_login(sess, self.acct)
         args, kw = sess.get.call_args_list[0]
         self.assertEqual(args[0], SVC["sso_entry"])
-        self.assertEqual(kw["allow_redirects"], False)
+        self.assertNotIn("allow_redirects", kw)  # 跟随 302 到登录表单页
 
-    def test_step1_non_302_fails(self):
-        sess, r = success_session()
-        sess.get.side_effect = [FakeResp(200)] + r[1:]
-        with self.assertRaises(LoginFailed) as cm:
-            keep_alive.oauth_login(sess, self.acct)
-        self.assertEqual(cm.exception.step, 1)
-
-    def test_step1_missing_location_fails(self):
-        sess, r = success_session()
-        sess.get.side_effect = [FakeResp(302)] + r[1:]
-        with self.assertRaises(LoginFailed) as cm:
-            keep_alive.oauth_login(sess, self.acct)
-        self.assertEqual(cm.exception.step, 1)
-
-    def test_step2_non_200_fails(self):
-        sess, r = success_session()
-        sess.get.side_effect = [r[0], FakeResp(500)]
-        with self.assertRaises(LoginFailed) as cm:
-            keep_alive.oauth_login(sess, self.acct)
-        self.assertEqual(cm.exception.step, 2)
-
-    def test_step2_no_state_fails(self):
-        sess, r = success_session()
-        sess.get.side_effect = [r[0], FakeResp(200, url="https://x/")]
-        with self.assertRaises(LoginFailed) as cm:
-            keep_alive.oauth_login(sess, self.acct)
-        self.assertEqual(cm.exception.step, 2)
-        self.assertIn("state", str(cm.exception))
-
-    def test_step3_non_302_fails(self):
+    def test_step1_non_200_fails(self):
         sess, _ = success_session()
-        sess.post.return_value = FakeResp(200, text="<form>")
+        sess.get.side_effect = [FakeResp(500)]
+        with self.assertRaises(LoginFailed) as cm:
+            keep_alive.oauth_login(sess, self.acct)
+        self.assertEqual(cm.exception.step, 1)
+
+    def test_step1_no_form_fails(self):
+        sess, _ = success_session()
+        sess.get.side_effect = [FakeResp(200, url=FORM_PAGE_URL,
+                                         text="<html>没有表单</html>")]
+        with self.assertRaises(LoginFailed) as cm:
+            keep_alive.oauth_login(sess, self.acct)
+        self.assertEqual(cm.exception.step, 1)
+        self.assertIn("表单", str(cm.exception))
+
+    def test_step2_post_200_relogin_fails(self):
+        sess, _ = success_session()
+        sess.post.return_value = FakeResp(200, text=FORM_HTML)
+        with self.assertRaises(LoginFailed) as cm:
+            keep_alive.oauth_login(sess, self.acct)
+        self.assertEqual(cm.exception.step, 2)
+
+    def test_step2_post_missing_location_fails(self):
+        sess, _ = success_session()
+        sess.post.return_value = FakeResp(302)
+        with self.assertRaises(LoginFailed) as cm:
+            keep_alive.oauth_login(sess, self.acct)
+        self.assertEqual(cm.exception.step, 2)
+
+    def test_step3_chain_lands_on_login_form_fails(self):
+        sess, r = success_session()
+        sess.get.side_effect = [r[0], r[1], form_page(), r[3]]
         with self.assertRaises(LoginFailed) as cm:
             keep_alive.oauth_login(sess, self.acct)
         self.assertEqual(cm.exception.step, 3)
 
-    def test_step4_non_302_fails(self):
+    def test_step3_chain_404_fails(self):
         sess, r = success_session()
-        sess.get.side_effect = [r[0], r[1], FakeResp(200), r[3]]
+        sess.get.side_effect = [r[0], r[1], FakeResp(404), r[3]]
         with self.assertRaises(LoginFailed) as cm:
             keep_alive.oauth_login(sess, self.acct)
-        self.assertEqual(cm.exception.step, 4)
+        self.assertEqual(cm.exception.step, 3)
 
-    def test_step5_bounced_to_login_page_fails(self):
+    def test_step3_too_many_redirects_fails(self):
+        sess, r = success_session()
+        loop = [FakeResp(302, headers={"Location": "https://x/"})
+                for _ in range(keep_alive.MAX_REDIRECTS + 1)]
+        sess.get.side_effect = [r[0]] + loop
+        with self.assertRaises(LoginFailed) as cm:
+            keep_alive.oauth_login(sess, self.acct)
+        self.assertEqual(cm.exception.step, 3)
+
+    def test_step4_bounced_to_login_page_fails(self):
         sess, r = success_session()
         sess.get.side_effect = [
             r[0], r[1], r[2],
@@ -139,9 +170,9 @@ class TestOauthLogin(unittest.TestCase):
         ]
         with self.assertRaises(LoginFailed) as cm:
             keep_alive.oauth_login(sess, self.acct)
-        self.assertEqual(cm.exception.step, 5)
+        self.assertEqual(cm.exception.step, 4)
 
-    def test_step5_unknown_markers_passes_with_warning(self):
+    def test_step4_unknown_markers_passes_with_warning(self):
         """HTML 未命中任何预期标记时：不抛异常（宁可信后人工确认）。"""
         sess, r = success_session()
         sess.get.side_effect = [
@@ -158,19 +189,43 @@ class TestOauthLogin(unittest.TestCase):
         self.assertIn("boom", str(cm.exception))
 
 
-class TestPullState(unittest.TestCase):
-    def test_url_query_wins(self):
-        r = FakeResp(200, url="https://x/?state=abc",
-                     text='<input name="state" value="from-form">')
-        self.assertEqual(keep_alive._pull_state(r), "abc")
+class TestFindLoginForm(unittest.TestCase):
+    def test_keycloak_form_parsed(self):
+        f = keep_alive._find_login_form(FORM_HTML, FORM_PAGE_URL)
+        self.assertIsNotNone(f)
+        self.assertTrue(f["action"].endswith("session_code=abc123"))
+        self.assertEqual(f["username"], "username")
+        self.assertEqual(f["password"], "password")
+        self.assertEqual(f["data"]["rememberMe"], "")
+        self.assertEqual(f["data"]["credentialId"], "")
 
-    def test_html_form_fallback(self):
-        r = FakeResp(200, url="https://x/",
-                     text='<input type="hidden" name="state" value="xyz">')
-        self.assertEqual(keep_alive._pull_state(r), "xyz")
+    def test_legacy_form_parsed(self):
+        html = """<form action="/oauth2/auth" method="post">
+            <input type="text" name="id" value="">
+            <input type="password" name="password">
+            <input type="hidden" name="state" value="st-9">
+            <input type="hidden" name="client_id" value="cid">
+            </form>"""
+        f = keep_alive._find_login_form(html, "https://login.x/oauth2/authorize")
+        self.assertIsNotNone(f)
+        self.assertEqual(f["username"], "id")
+        self.assertEqual(f["action"], "https://login.x/oauth2/auth")
+        self.assertEqual(f["data"]["state"], "st-9")
+        self.assertEqual(f["data"]["client_id"], "cid")
 
-    def test_absent_returns_none(self):
-        self.assertIsNone(keep_alive._pull_state(FakeResp(200, url="https://x/")))
+    def test_no_password_form_returns_none(self):
+        html = '<form action="/a"><input type="text" name="q"></form>'
+        self.assertIsNone(keep_alive._find_login_form(html, "https://x/"))
+
+    def test_no_form_returns_none(self):
+        self.assertIsNone(keep_alive._find_login_form("<html>hi</html>", "https://x/"))
+
+    def test_relative_action_resolved(self):
+        html = ('<form action="login-actions/authenticate?session_code=zz"><input '
+                'type="text" name="username"><input type="password" name="password"></form>')
+        f = keep_alive._find_login_form(html, "https://sso.x/realms/one/")
+        self.assertEqual(f["action"],
+                         "https://sso.x/realms/one/login-actions/authenticate?session_code=zz")
 
 
 # ---------------------------------------------------------------- WebDAV 探活

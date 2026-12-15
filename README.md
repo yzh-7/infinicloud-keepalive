@@ -3,10 +3,12 @@
 InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账号因「长期不活跃」被官方处理
 （官方 2026-05 发布公告），并可选做一次 **WebDAV 只读探活**（PROPFIND）作为额外的使用痕迹。
 
-> 登录流程是服务端的 5 步 OAuth2 网页行为——端点、表单字段属于服务端事实
+> 登录流程是服务端 4 步 OAuth2 网页行为（2026-12 起 SSO 后端为
+> Keycloak：`sso.infinicloud.com/realms/one`）——端点、表单字段属于服务端事实
 >（可参考公开逆向资料，如 [ikun5200/infini-cloud](https://github.com/ikun5200/infini-cloud)）。
-> 本仓库代码为**独立重写**，不复用任何现有仓库的实现；官方改版时只需更新
-> `keep_alive.py` 顶部的 `SVC` 事实表。
+> 本仓库代码为**独立重写**，登录表单在运行时泛化解析（字段名/隐藏项自动跟随
+> SSO 实现），官方再改版大概率不用改代码；极端情况只需改 `keep_alive.py`
+> 顶部的 `SVC` 事实表。
 
 ## 文档
 
@@ -18,9 +20,9 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 
 | 文件 | 说明 |
 |---|---|
-| `keep_alive.py` | 全部逻辑：5 步 OAuth2 登录 + 可选 WebDAV PROPFIND + 多账号 |
+| `keep_alive.py` | 全部逻辑：4 步 OAuth2 登录（运行时泛化解析表单）+ 可选 WebDAV PROPFIND + 多账号 |
 | `.github/workflows/keep_alive.yml` | 每天北京时间 02:00（UTC 18:00）自动跑 + 可手动触发 |
-| `tests/test_keep_alive.py` | 离线单元测试（40 用例，mock 掉网络，可本地直接跑） |
+| `tests/test_keep_alive.py` | 离线单元测试（43 用例，mock 掉网络，可本地直接跑） |
 | `requirements.txt` | requests / certifi / urllib3 |
 | `.gitignore` | 排除本地 `config.json`（含密码，永不入库） |
 
@@ -63,14 +65,15 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 
 ## 排障（日志会打印失败在哪一步）
 
-- **Step 1**（SSO 入口非 302）→ 官方 SSO 入口变了
-- **Step 2**（拿不到 `state`）→ 登录页 HTML 结构变了
-- **Step 3**（POST 非 302）→ 凭据错误，或登录流程加了新环节（先去官网手动登录一次对比）
-- **Step 5**（被弹回登录页）→ 凭据错误或登录态失效
+- **Step 1**（SSO 入口没落到登录表单页）→ SSO 入口地址变了
+- **Step 2**（POST 表单后没拿到 302）→ 密码错，或登录表单加了新字段/人机验证
+  （日志会列出当前表单字段名，对着加）
+- **Step 3**（302 跳转链异常）→ 跳转链中途中断/超限/又落回登录页
+- **Step 4**（被弹回登录页）→ 凭据错误或登录态没建立
 - **exit 2** → WebDAV 凭据错或端点挂
 
-注意：官方 2026-07-07 上过一次新认证系统（强制重置密码）。如果某天突然失败，
-先用手机浏览器打开官网确认登录页是否还长一样。
+注意：官方 2026-07-07 上过一次新认证系统（强制重置密码），2026-12 SSO 又迁到
+Keycloak。如果某天突然失败，先用手机浏览器打开官网手动登录一次，看页面变化。
 
 ## 本地调试
 
@@ -87,7 +90,7 @@ python3 keep_alive.py --no-probe          # 跳过 WebDAV 探活
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v    # 40 用例，离线，不碰网络
+python3 -m unittest discover -s tests -v    # 43 用例，离线，不碰网络
 ```
 
 设计取舍与每类测试的对应关系见 [DESIGN.md §6](DESIGN.md)。
