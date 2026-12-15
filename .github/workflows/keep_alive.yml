@@ -10,6 +10,8 @@ jobs:
   # 离线单测（不碰真实服务；失败只报警不阻塞 keep-alive）
   tests:
     runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Shanghai   # 日志时间戳按北京时间显示（runner 默认 UTC）
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,6 +22,8 @@ jobs:
 
   keep-alive:
     runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Shanghai   # 日志时间戳按北京时间显示（runner 默认 UTC）
     steps:
       - name: Checkout
         uses: actions/checkout@v4

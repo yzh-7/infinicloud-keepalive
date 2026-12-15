@@ -85,6 +85,10 @@ def _now_utc() -> _dt.datetime:
     return _dt.datetime.now(_dt.timezone.utc)
 
 _AGE_LIMIT = _dt.timedelta(hours=OTP_CODE_TTL_HOURS)
+# since 门禁容差：邮件 Date 头只有秒精度，而 since（t0）在发码 POST 之后才取，
+# 新邮件会早于 t0 零点几秒——不加容差会把自己这次的新邮件当成旧邮件排除。
+# 相邻两次 flow 间隔以分钟计，90 秒内不可能混入上一 flow 的邮件。
+_GATE_TOLERANCE = _dt.timedelta(seconds=90)
 
 
 class LegacyTLSAdapter(HTTPAdapter):
@@ -332,6 +336,8 @@ def fetch_otp_code(mail: MailConfig, since: _dt.datetime, wait: int = 600,
 
     验证码与发起它的登录流程（flow）绑定，旧流程的码对新表单无效，
     所以只认 since 之后（且 12 小时内）的邮件——而不是“收件箱最新的”。
+    since 门禁带 90 秒容差（_GATE_TOLERANCE）：邮件 Date 头是秒精度，
+    新邮件会早于 since（POST 后才取）零点几秒，不容差会误杀。
     默认窗口 600 秒：码有效期 15 分钟，而实测发码邮件的 SMTP 送达
     可能滞后 5 分钟以上，窗口太短会“码已发出但没等到邮件”而误报失败。
     整个窗口复用一条 IMAP 连接（每轮只搜索+取信）；中途断线自动重连一次。
@@ -362,7 +368,8 @@ def fetch_otp_code(mail: MailConfig, since: _dt.datetime, wait: int = 600,
                 if not (OTP_SENDER_RE.search(sender) or OTP_SUBJECT_RE.search(subj)):
                     continue
                 date = _email_date(raw)
-                if date is None or date < since or _now_utc() - date > _AGE_LIMIT:
+                if date is None or date < since - _GATE_TOLERANCE \
+                        or _now_utc() - date > _AGE_LIMIT:
                     continue
                 code = _extract_otp_code(raw)
                 if code:
@@ -383,8 +390,9 @@ def fetch_otp_code(mail: MailConfig, since: _dt.datetime, wait: int = 600,
                 conn.logout()
             except Exception:
                 pass
+    since_local = since.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     raise OtpFetchFailed(
-        f"{wait} 秒内未取到 since={since.isoformat()} 之后的 Passcode 邮件。"
+        f"{wait} 秒内未取到 since={since_local} 之后的 Passcode 邮件。"
         f"收件箱主题: {subjects_seen or '(空)'}；请确认 Passcode 邮件发往的就是该 IMAP 邮箱")
 
 def _diagnose_relogin(resp, acct: Account) -> None:

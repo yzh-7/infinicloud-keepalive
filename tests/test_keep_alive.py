@@ -816,6 +816,59 @@ class TestOtpFetchConnection(unittest.TestCase):
                 since=now - dt.timedelta(minutes=5), wait=0)
         self.assertEqual("777888", code)
 
+    def test_gate_tolerance_accepts_email_30s_before_since(self):
+        """门禁容差：邮件 Date 头只有秒精度，而 since（t0）在发码 POST 之后才取，
+        新邮件会早于 since 零点几秒——30 秒内的"旧邮件"必须放行（P1 2026-12-15：
+        13:23 的 run 被 05:23:02.000 的 Date 头误杀，白等满 600s 超时）。"""
+        import datetime as dt
+        now = dt.datetime.now(dt.timezone.utc)
+        near = _otp_mail("333444",
+                         (now - dt.timedelta(seconds=30)).strftime("%a, %d %b %Y %H:%M:%S +0000"))
+        inbox = [[near]]
+        conn = FakeImap("imap.qq.com", 993, inbox)
+        FakeImap.instances.clear()
+        with mock.patch.object(keep_alive.imaplib, "IMAP4_SSL", return_value=conn), \
+             mock.patch.object(keep_alive, "time"):
+            code = keep_alive.fetch_otp_code(
+                keep_alive.MailConfig("imap.qq.com:993", "u", "AUTH"),
+                since=now, wait=0)
+        self.assertEqual("333444", code)
+
+    def test_gate_still_rejects_email_far_before_since(self):
+        """120 秒前的邮件（超出 90 秒容差）依旧排除——容差不吞旧 flow 的码。"""
+        import datetime as dt
+        now = dt.datetime.now(dt.timezone.utc)
+        far = _otp_mail("555666",
+                        (now - dt.timedelta(seconds=120)).strftime("%a, %d %b %Y %H:%M:%S +0000"))
+        inbox = [[far]]
+        conn = FakeImap("imap.qq.com", 993, inbox)
+        FakeImap.instances.clear()
+        with mock.patch.object(keep_alive.imaplib, "IMAP4_SSL", return_value=conn), \
+             mock.patch.object(keep_alive, "time"):
+            with self.assertRaises(keep_alive.OtpFetchFailed) as cm:
+                keep_alive.fetch_otp_code(
+                    keep_alive.MailConfig("imap.qq.com:993", "u", "AUTH"),
+                    since=now, wait=0)
+        self.assertIn("未取到", str(cm.exception))
+
+    def test_failed_message_since_in_local_time(self):
+        """OtpFetchFailed 的 since 显示为本地时间（workflow 设了 TZ=Asia/Shanghai，
+        用户不再对着 +00:00 换算 8 小时）。"""
+        import datetime as dt
+        now = dt.datetime.now(dt.timezone.utc)
+        conn = FakeImap("imap.qq.com", 993, [[]])
+        FakeImap.instances.clear()
+        with mock.patch.object(keep_alive.imaplib, "IMAP4_SSL", return_value=conn), \
+             mock.patch.object(keep_alive, "time"):
+            with self.assertRaises(keep_alive.OtpFetchFailed) as cm:
+                keep_alive.fetch_otp_code(
+                    keep_alive.MailConfig("imap.qq.com", "u", "AUTH"),
+                    since=now, wait=0)
+        msg = str(cm.exception)
+        expected = now.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        self.assertIn(expected, msg)
+        self.assertNotIn(now.isoformat(), msg)  # 不再是 UTC isoformat
+
 
 class TestLoadMailStrict(unittest.TestCase):
     """P2：配了授权码没配邮箱地址 → 加载时即报错（不拖到 IMAP 登录的 AUTHFAILED）。"""
