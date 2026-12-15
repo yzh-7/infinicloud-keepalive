@@ -159,7 +159,11 @@ def oauth_login(sess: requests.Session, acct: Account) -> None:
             "redirect_uri": SVC["redirect_uri"],
             "scope": "all",
         }, allow_redirects=False, timeout=TIMEOUT)
-        _expect(r, (302,), 3, "POST /oauth2/auth")
+        if r.status_code != 302:
+            # 诊断：200 时正文往往写明真实原因（凭据被拒 / 弹回登录表单 / 验证码）
+            excerpt = " ".join(r.text[:400].split())
+            LOG.error("[%s] step3 正文片段: %s", acct.id, excerpt[:300] or "(空)")
+            raise LoginFailed(3, f"POST /oauth2/auth 期望 [302]，实际 {r.status_code}")
         authorize = r.headers.get("Location")
         if not authorize:
             raise LoginFailed(3, "302 缺少 Location 头")
