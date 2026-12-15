@@ -11,14 +11,18 @@ infinicloud-keepalive — InfiniCLOUD 自动保活（独立实现）
 仓库的任何代码片段。
 
 用法:
-  ACCOUNTS="id:pass,id2:pass2" python3 keep_alive.py
+  INFINICLOUD_ACCOUNTS="id:pass,id2:pass2" python3 keep_alive.py
   python3 keep_alive.py --config config.json
   python3 keep_alive.py --list              # 查看当前加载的账号
   python3 keep_alive.py --accounts id1 id2  # 只跑部分账号
   python3 keep_alive.py --no-probe          # 跳过 WebDAV 探活
 
+配置来源优先级：INFINICLOUD_<名称> 命名空间环境变量 > 无前缀同名环境变量
+（本地裸跑兼容） > 本地 config.json。多账号写在同一个变量里逗号分隔：
+  INFINICLOUD_ACCOUNTS="a@x.com:1, b@x.com:2"
+
 WebDAV 探活凭据（均可选，缺省跳过；三个必须同时提供）:
-  WEBDAV_URL / WEBDAV_USER / WEBDAV_PASS
+  INFINICLOUD_WEBDAV_URL / INFINICLOUD_WEBDAV_USER / INFINICLOUD_WEBDAV_PASS
 
 退出码:
   0  全部账号登录成功，且 WebDAV 探活通过（或未配置）
@@ -200,9 +204,15 @@ def probe_webdav(sess: requests.Session, url: str, user: str, pwd: str) -> None:
 # --------------------------------------------------------------------------
 # 配置加载
 # --------------------------------------------------------------------------
+def _env(name: str) -> str:
+    """INFINICLOUD_<name>（命名空间，GHA 推荐）优先，无前缀 <name>（本地裸跑）兜底。"""
+    return (os.environ.get(f"INFINICLOUD_{name}", "").strip()
+            or os.environ.get(name, "").strip())
+
+
 def load_accounts(path: str, only: list[str] | None = None) -> list[Account]:
-    """环境变量 ACCOUNTS 优先；否则读本地 JSON。"""
-    raw = os.environ.get("ACCOUNTS", "").strip()
+    """环境变量 INFINICLOUD_ACCOUNTS（或无前缀 ACCOUNTS）优先；否则读本地 JSON。"""
+    raw = _env("ACCOUNTS")
     if raw:
         accounts: list[Account] = []
         for part in raw.split(","):
@@ -239,10 +249,10 @@ def load_accounts(path: str, only: list[str] | None = None) -> list[Account]:
 
 
 def load_webdav(path: str) -> tuple[str, str, str] | None:
-    """WEBDAV_* 三件套（环境变量优先，缺省读 config.json）；不齐则返回 None。"""
-    url = os.environ.get("WEBDAV_URL", "").strip()
-    user = os.environ.get("WEBDAV_USER", "").strip()
-    pwd = os.environ.get("WEBDAV_PASS", "").strip()
+    """WEBDAV_* 三件套（INFINICLOUD_WEBDAV_* 优先，缺省读 config.json）；不齐则 None。"""
+    url = _env("WEBDAV_URL")
+    user = _env("WEBDAV_USER")
+    pwd = _env("WEBDAV_PASS")
     if url or user or pwd:
         if not (url and user and pwd):
             LOG.warning("WEBDAV_URL/WEBDAV_USER/WEBDAV_PASS 未配齐，跳过探活")

@@ -219,6 +219,14 @@ class TestLoadAccounts(unittest.TestCase):
         self.assertEqual([a.id for a in got], ["a@x.com", "b@x.com"])
         self.assertEqual(got[0].password, "1")
 
+    def test_prefixed_env_var_wins_over_plain(self):
+        with mock.patch.dict(os.environ,
+                             {"INFINICLOUD_ACCOUNTS": "p:9", "ACCOUNTS": "plain:1"},
+                             clear=True):
+            got = keep_alive.load_accounts("unused.json")
+        self.assertEqual([a.id for a in got], ["p"])
+        self.assertEqual(got[0].password, "9")
+
     def test_env_var_malformed_entries_skipped(self):
         with mock.patch.dict(os.environ, {"ACCOUNTS": "no-colon, x: , :y, ok:z"}, clear=True):
             got = keep_alive.load_accounts("unused.json")
@@ -259,6 +267,19 @@ class TestLoadWebdav(unittest.TestCase):
         env = {"WEBDAV_URL": "https://wd/", "WEBDAV_USER": "u", "WEBDAV_PASS": "p"}
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(keep_alive.load_webdav("x"), ("https://wd/", "u", "p"))
+
+    def test_prefixed_env_var_wins_over_plain(self):
+        env = {
+            "INFINICLOUD_WEBDAV_URL": "https://prefixed/",
+            "INFINICLOUD_WEBDAV_USER": "pu",
+            "INFINICLOUD_WEBDAV_PASS": "pp",
+            "WEBDAV_URL": "https://plain/",
+            "WEBDAV_USER": "u",
+            "WEBDAV_PASS": "p",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(keep_alive.load_webdav("x"),
+                             ("https://prefixed/", "pu", "pp"))
 
     def test_env_partial_returns_none(self):
         with mock.patch.dict(os.environ, {"WEBDAV_URL": "https://wd/"}, clear=True):

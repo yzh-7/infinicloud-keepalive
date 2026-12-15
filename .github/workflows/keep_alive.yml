@@ -23,8 +23,11 @@ jobs:
 
       - name: Run keep alive
         env:
-          ACCOUNTS: ${{ secrets.ACCOUNTS }}
-          WEBDAV_URL: ${{ secrets.WEBDAV_URL }}
-          WEBDAV_USER: ${{ secrets.WEBDAV_USER }}
-          WEBDAV_PASS: ${{ secrets.WEBDAV_PASS }}
+          # Secrets 一律带 INFINICLOUD_ 前缀（便于同仓库多服务分区）；
+          # 脚本优先读 INFINICLOUD_*，无前缀同名环境变量作为本地兜底。
+          # 多账号：INFINICLOUD_ACCOUNTS="a:1, b:2" 逗号分隔
+          INFINICLOUD_ACCOUNTS: ${{ secrets.INFINICLOUD_ACCOUNTS }}
+          INFINICLOUD_WEBDAV_URL: ${{ secrets.INFINICLOUD_WEBDAV_URL }}
+          INFINICLOUD_WEBDAV_USER: ${{ secrets.INFINICLOUD_WEBDAV_USER }}
+          INFINICLOUD_WEBDAV_PASS: ${{ secrets.INFINICLOUD_WEBDAV_PASS }}
         run: python3 keep_alive.py

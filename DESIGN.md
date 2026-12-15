@@ -62,8 +62,8 @@ cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了�
 | ③ | `LoginFailed(3)` | 1 | 凭据错；或官方加了验证码/新表单字段 | `oauth_login` 的 post_form |
 | ④ | `LoginFailed(4)` | 1 | OAuth 授权端点变更 | `SVC["authorize_url"]` |
 | ⑤ | `LoginFailed(5)` | 1 | 被弹回登录页（凭据错/登录态失效） | `oauth_login` 步骤 5 的 marker 列表 |
-| WebDAV | `ProbeFailed` | 2 | 401 = 凭据错；5xx = 服务端 | `WEBDAV_PASS` Secret / 服务端状态 |
-| 配置 | `SystemExit` | 3 | `ACCOUNTS` 没配或格式错 | GitHub Secrets |
+| WebDAV | `ProbeFailed` | 2 | 401 = 凭据错；5xx = 服务端 | `INFINICLOUD_WEBDAV_PASS` Secret / 服务端状态 |
+| 配置 | `SystemExit` | 3 | `INFINICLOUD_ACCOUNTS` 没配或格式错 | GitHub Secrets |
 
 **设计取舍**：
 
@@ -110,7 +110,7 @@ GET 生效；POST（登录）不自动重试——登录成功是**恰好一次*
 | SSO 入口 / authorize URL / client_id | `SVC` 表（文件顶部，集中） | 步骤 1/2/4 失败 |
 | 登录表单字段名 | `oauth_login` 的 `post_form` | 步骤 3 失败 + 弹回登录页 |
 | My Page 成功标记 | `oauth_login` 步骤 5 的 `markers` 列表 | 第 5 步打 WARNING |
-| WebDAV 凭据 | `WEBDAV_*` Secrets | 步骤 0 返回 401 |
+| WebDAV 凭据 | `INFINICLOUD_WEBDAV_*` Secrets | 步骤 0 返回 401 |
 | 新增验证码/2FA | 步骤 3 后弹回登录页或返回 200 表单 | 先手动登录一次对比 |
 
 **官方 2026-07-07 换过认证系统**（强制重置密码），所以这个维护清单要
@@ -120,7 +120,7 @@ GET 生效；POST（登录）不自动重试——登录成功是**恰好一次*
 
 | 层 | 工具 | 覆盖 | 成本 |
 |---|---|---|---|
-| 离线单测 | `unittest` + `unittest.mock` | 38 用例：每一步的 200/302 分支、state 提取、PROPFIND 状态码映射、`ACCOUNTS` 解析边界、退出码、TLS 参数 | 0（不碰网络） |
+| 离线单测 | `unittest` + `unittest.mock` | 40 用例：每一步的 200/302 分支、state 提取、PROPFIND 状态码映射、`ACCOUNTS` 解析边界、退出码、TLS 参数 | 0（不碰网络） |
 | 冒烟 | GHA manual trigger | 真实网络 + 真实账号 | 每天自动 |
 
 **单测里 mock 的是 `requests.Session`，不是 `requests` 本身**：

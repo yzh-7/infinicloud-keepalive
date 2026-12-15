@@ -20,7 +20,7 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 |---|---|
 | `keep_alive.py` | 全部逻辑：5 步 OAuth2 登录 + 可选 WebDAV PROPFIND + 多账号 |
 | `.github/workflows/keep_alive.yml` | 每天北京时间 02:00（UTC 18:00）自动跑 + 可手动触发 |
-| `tests/test_keep_alive.py` | 离线单元测试（38 用例，mock 掉网络，可本地直接跑） |
+| `tests/test_keep_alive.py` | 离线单元测试（40 用例，mock 掉网络，可本地直接跑） |
 | `requirements.txt` | requests / certifi / urllib3 |
 | `.gitignore` | 排除本地 `config.json`（含密码，永不入库） |
 
@@ -31,12 +31,15 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 
    | Name | Value | 必填 |
    |------|-------|:---:|
-   | `ACCOUNTS` | `你的InfiniCLOUD账号:密码`（多账号用逗号分隔） | ✅ |
-   | `WEBDAV_URL` | My Page → Apps Connection 里记录的 WebDAV 根地址 | 可选 |
-   | `WEBDAV_USER` | WebDAV 用户名 | 可选 |
-   | `WEBDAV_PASS` | WebDAV 密码（**可能与账号密码不同**） | 可选 |
+   | `INFINICLOUD_ACCOUNTS` | `你的账号:密码`；多账号逗号分隔 `a:1, b:2` | ✅ |
+   | `INFINICLOUD_WEBDAV_URL` | My Page → Apps Connection 里记录的 WebDAV 根地址 | 可选 |
+   | `INFINICLOUD_WEBDAV_USER` | WebDAV 用户名 | 可选 |
+   | `INFINICLOUD_WEBDAV_PASS` | WebDAV 密码（**可能与账号密码不同**） | 可选 |
 
-   只配 `ACCOUNTS` 也行：那时脚本只做登录保活，跳过 WebDAV 探活。
+   统一带 `INFINICLOUD_` 前缀，便于同一仓库将来放其他服务的 Secrets 分区。
+   只配 `INFINICLOUD_ACCOUNTS` 也行：那时脚本只做登录保活，跳过 WebDAV 探活。
+   **多账号**：全写在 `INFINICLOUD_ACCOUNTS` 里逗号分隔即可，每个账号独立
+   Session、独立失败，互不影响。
 3. **Actions 页 → 手动 Run workflow 一次**，确认日志以 `保活完成 - 全部成功（exit 0）` 结尾。
    通过后不用管了，cron 每天 02:00 自动执行。
 
@@ -84,7 +87,7 @@ python3 keep_alive.py --no-probe          # 跳过 WebDAV 探活
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v    # 38 用例，离线，不碰网络
+python3 -m unittest discover -s tests -v    # 40 用例，离线，不碰网络
 ```
 
 设计取舍与每类测试的对应关系见 [DESIGN.md §6](DESIGN.md)。

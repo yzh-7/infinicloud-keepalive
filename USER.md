@@ -31,12 +31,18 @@ git push -u origin main
 
 | Name | 示例值 | 必填 |
 |---|---|:--:|
-| `ACCOUNTS` | `zhangsan:pass1234`（多账号逗号分隔：`a:1,b:2`） | ✅ |
-| `WEBDAV_URL` | `https://xxx.infini-cloud.net/xxx/`（Apps Connection 页面给的 WebDAV 根地址） | 可选 |
-| `WEBDAV_USER` | WebDAV 用户名 | 可选 |
-| `WEBDAV_PASS` | WebDAV 密码 | 可选 |
+| `INFINICLOUD_ACCOUNTS` | `zhangsan:pass1234`（多账号逗号分隔：`a:1, b:2`） | ✅ |
+| `INFINICLOUD_WEBDAV_URL` | `https://xxx.infini-cloud.net/xxx/`（Apps Connection 页面给的 WebDAV 根地址） | 可选 |
+| `INFINICLOUD_WEBDAV_USER` | WebDAV 用户名 | 可选 |
+| `INFINICLOUD_WEBDAV_PASS` | WebDAV 密码（可能与账号密码不同） | 可选 |
 
-只填 `ACCOUNTS` 也能用：那就只做登录保活，自动跳过 WebDAV 探活。
+所有 Secrets 统一带 `INFINICLOUD_` 前缀，方便这个仓库将来再放别的服务的
+Secrets 时按前缀分区。只填 `INFINICLOUD_ACCOUNTS` 也能用：那时只做登录保活，
+自动跳过 WebDAV 探活。
+
+**多个账号**：全部写进同一个 `INFINICLOUD_ACCOUNTS`，逗号分隔。每个账号用
+独立 Session、独立 cookie 池，一个账号失败不影响其他账号；WebDAV 探活是全局
+一次（一个 WebDAV 凭据），对应主账号即可。
 
 **③ 手动验证一次**
 
@@ -60,8 +66,8 @@ git push -u origin main
 ```bash
 pip install -r requirements.txt
 
-# 环境变量方式
-ACCOUNTS="a:1" python3 keep_alive.py
+# 环境变量方式（INFINICLOUD_ 前缀优先；无前缀同名变量本地裸跑也认）
+INFINICLOUD_ACCOUNTS="a:1" python3 keep_alive.py
 
 # 本地配置文件方式（config.json 已 gitignore，密码不会入库）
 python3 keep_alive.py --list                 # 只列出账号
@@ -100,8 +106,8 @@ WebDAV 的 URL / 用户名 / 密码（密码可能与账号密码不同，也可
 | 退出码 | 含义 | 首先检查 |
 |:--:|---|---|
 | 1 | 有账号登录失败 | 日志里的「第 N 步失败」（下表）；先在手机浏览器手动登录一次官网确认流程是否变化 |
-| 2 | 登录成功但 WebDAV 探活失败 | 401 → `WEBDAV_PASS` 填错；5xx/超时 → 服务端或网络 |
-| 3 | 配置错误 | `ACCOUNTS` Secret 没配或格式不对（必须是 `id:password`） |
+| 2 | 登录成功但 WebDAV 探活失败 | 401 → `INFINICLOUD_WEBDAV_PASS` 填错；5xx/超时 → 服务端或网络 |
+| 3 | 配置错误 | `INFINICLOUD_ACCOUNTS` Secret 没配或格式不对（必须是 `id:password`） |
 
 ### 5.2 按失败步骤（日志会打印 `第 N 步`）
 
