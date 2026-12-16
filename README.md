@@ -22,7 +22,7 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 | 文件 | 说明 |
 |---|---|
 | `keep_alive.py` | 全部逻辑：5 步 OAuth2 登录（运行时泛化解析表单 + 邮箱 Passcode IMAP 取码）+ 可选 WebDAV PROPFIND + 多账号 |
-| `.github/workflows/keep_alive.yml` | 每天北京时间 02:00（UTC 18:00）自动跑 + 可手动触发 |
+| `.github/workflows/keep_alive.yml` | 每天北京时间 02:00（`CRON_TZ: Asia/Shanghai` 直接写 `0 2 * * *`）自动跑 + 可手动触发 |
 | `tests/test_keep_alive.py` | 离线单元测试（63 用例，mock 掉网络，可本地直接跑） |
 | `requirements.txt` | requests / certifi / urllib3 |
 | `.gitignore` | 排除本地 `config.json`（含密码，永不入库） |
