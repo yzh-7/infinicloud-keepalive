@@ -386,12 +386,12 @@ class TestLoadMail(unittest.TestCase):
     def test_env_full(self):
         with mock.patch.dict(os.environ,
                              {"INFINICLOUD_IMAP_AUTH": "IMAPPASS",
-                              "INFINICLOUD_IMAP_USER": "1528303649@qq.com"},
+                              "INFINICLOUD_IMAP_USER": "user@example.com"},
                              clear=True):
             m = keep_alive.load_mail()
         self.assertIsInstance(m, keep_alive.MailConfig)
         self.assertEqual("imap.qq.com:993", m.host)
-        self.assertEqual("1528303649@qq.com", m.user)
+        self.assertEqual("user@example.com", m.user)
         self.assertEqual("IMAPPASS", m.auth)
 
     def test_env_custom_host(self):
