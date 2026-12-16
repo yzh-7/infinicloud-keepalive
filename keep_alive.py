@@ -319,7 +319,9 @@ def _extract_otp_code(raw: bytes) -> str | None:
                 parts.append(payload.decode(
                     part.get_content_charset() or "utf-8", "replace"))
     text = re.sub(r"<[^>]+>", " ", " ".join(parts))
-    for m in re.finditer(r"\b(\d{4,8})\b", text):
+    # 只认 6 位：InfiniCLOUD Passcode 固定 6 位，4/5/7/8 位相邻数字多为
+    # 订单号/日期，收紧可避免错码提交（审计 2026-12-16）
+    for m in re.finditer(r"\b(\d{6})\b", text):
         window = text[max(0, m.start() - 80):m.end() + 80].lower()
         if any(k in window for k in ("passcode", "verification code",
                                      "otp", "code is", "code:")):
@@ -511,6 +513,8 @@ class ProbeFailed(Exception):
 
 
 def probe_webdav(sess: requests.Session, url: str, user: str, pwd: str) -> None:
+    if not url.startswith("https://"):
+        raise ProbeFailed(f"WebDAV URL 必须为 https://（Basic 凭据不能走明文）: {url[:60]}")
     try:
         r = sess.request("PROPFIND", url, auth=(user, pwd),
                          headers={"Depth": "0"}, timeout=TIMEOUT)

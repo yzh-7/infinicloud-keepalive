@@ -379,6 +379,14 @@ class TestExtractOtpCode(unittest.TestCase):
         )
         self.assertEqual("556677", keep_alive._extract_otp_code(msg_bytes))
 
+    def test_keyword_window_only_six_digit(self):
+        # 8 位数字紧邻关键词不算码（收紧为 6 位，审计 2026-12-16）
+        raw = self._mail("Order 12345678 confirmed. No passcode here.")
+        self.assertIsNone(keep_alive._extract_otp_code(raw))
+        # 多 6 位码时优先取关键词附近那个（远端码必须离关键词 >80 字符窗口）
+        raw = self._mail("Your passcode is 333444. " + "y" * 120 + " Tracking 111222.")
+        self.assertEqual("333444", keep_alive._extract_otp_code(raw))
+
 
 class TestLoadMail(unittest.TestCase):
     """load_mail：IMAP 取码配置。"""
@@ -493,6 +501,14 @@ class TestProbeWebdav(unittest.TestCase):
             keep_alive.probe_webdav(
                 self._sess(requests.exceptions.Timeout("slow")), "https://wd/", "u", "p")
         self.assertIn("网络异常", str(cm.exception))
+
+    def test_http_url_rejected(self):
+        # 审计 2026-12-16：Basic 凭据不能走明文 http，非 https 直接拒绝
+        sess = self._sess(FakeResp(207))
+        with self.assertRaises(ProbeFailed) as cm:
+            keep_alive.probe_webdav(sess, "http://wd/", "u", "p")
+        self.assertIn("https", str(cm.exception))
+        sess.request.assert_not_called()
 
 
 # ---------------------------------------------------------------- 配置加载
