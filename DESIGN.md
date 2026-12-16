@@ -46,7 +46,7 @@ cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了�
          → 或 200 + 邮箱 Passcode 表单（kc-otp-login-form，2026-12 新增）
 ③  【仅当 ② 落到 Passcode 表单】IMAP 收取账号邮箱里的验证码并回填提交
          （IMAP 授权码 INFINICLOUD_IMAP_AUTH；10 秒轮询、最长 600 秒、
-           扫今日 INBOX 最新 6 封，只读不删）
+           扫今日 INBOX 最新 10 封，只读不删）
 ④  跟随 302 跳转链（≤ MAX_REDIRECTS=8 跳；链中 200 若含 password 表单
          = 被踢回登录页；非 200/30x = 断链）
 ⑤  GET  https://infini-cloud.net/en/modules/mypage/usage/
@@ -59,8 +59,9 @@ cookie），WebDAV PROPFIND 是附加的"存储使用痕迹"，两者都做了�
 
 **Passcode 泛化解析**（`_find_otp_form` + `_extract_otp_code`）：第 ③ 步的表单定位与
 取码都按结构而非文案——表单里出现 `name="emailCode"` 的 input 即识别为 Passcode 表单；
-验证码优先取紧邻 passcode/verification/otp 关键词的 4–8 位数字，否则取全文唯一的
-6 位数字。邮件标题/正文改版只影响"关键词表"，不影响流程。
+验证码优先取紧邻 passcode/verification/otp 关键词的 6 位码，否则取全文唯一的
+6 位数字（2026-12 审计收紧为 6 位：同窗的 4/5/7/8 位数字更可能是订单号/追踪号，
+误提交会触发服务端冷却）。邮件标题/正文改版只影响"关键词表"，不影响流程。
 
 **表单泛化解析**（`_find_login_form`）：不写死字段名。找第一个含
 `type=password` 的 `<form>`，隐藏/复选/单选/提交字段的值原样进 payload；
@@ -137,14 +138,14 @@ GET 生效；POST（登录）不自动重试——登录成功是**恰好一次*
 | WebDAV 凭据 | `INFINICLOUD_WEBDAV_*` Secrets | 探活返回 401 |
 
 **官方 2026-07-07 换过认证系统**（强制重置密码），**2026-12 又迁了 SSO
-后端（Keycloak）**，**2026-12 又加入了邮箱 Passcode 环节**，所以这个维护清单要当作常态而非一次性；泛化解析把大部分
+后端（Keycloak）**，**2026-12 又加入了邮箱 Passcode 环节**，所以这个维护清单要当作日常维护项；泛化解析把大部分
 改版成本降到了"看日志"级别。
 
 ## 6. 测试策略
 
 | 层 | 工具 | 覆盖 | 成本 |
 |---|---|---|---|
-| 离线单测 | `unittest` + `unittest.mock` | 63 用例：每步 200/302 分支、登录表单解析（Keycloak 版/旧版/无密码表单/相对 action）、Passcode 表单解析/取码正文解析/IMAP 配置、跳转链异常、PROPFIND 状态码映射、`ACCOUNTS` 解析边界、退出码、TLS 参数 | 0（不碰网络） |
+| 离线单测 | `unittest` + `unittest.mock` | 74 用例：每步 200/302 分支、登录表单解析（Keycloak 版/旧版/无密码表单/相对 action）、Passcode 表单解析/取码正文解析/IMAP 配置、跳转链异常、PROPFIND 状态码映射、`ACCOUNTS` 解析边界、退出码、TLS 参数 | 0（不碰网络） |
 | 冒烟 | GHA manual trigger | 真实网络 + 真实账号 | 每天自动 |
 
 **单测里 mock 的是 `requests.Session`，不是 `requests` 本身**：
@@ -157,5 +158,11 @@ GET 生效；POST（登录）不自动重试——登录成功是**恰好一次*
   `config.json`；仓库代码可完全公开。
 - 脚本**不持久化**任何密码（GHA runner 是无状态的，每 run 全新容器）。
 - WebDAV PROPFIND 是**只读**操作，不产生文件、不产生费用。
-- 多账号场景下**一个账号的密码泄露不影响其他账号**（每账号独立 Secrets
-  条目 + 独立 Session）。
+- **多账号隔离在代码层**：每账号独立 Session/cookie 池，一个账号失败不影响
+  其他账号的登录；但多账号通常共享同一条 `INFINICLOUD_ACCOUNTS` Secret，
+  **该 Secret 泄露的影响面是里面的全部账号**——需要更强隔离就按账号拆分
+  Secrets、分仓部署，配 `--accounts` 各跑各的。
+- **WebDAV 探活仅 https**：`probe_webdav` 发请求前校验 scheme，非
+  `https://` 的 URL 直接 `ProbeFailed`——Basic 凭据不会走明文（2026-12 审计加固）。
+- **取码关键词窗口只认 6 位**：订单号/追踪号等其它位数的数字不进候选，
+  防误提交触发服务端冷却（2026-12 审计加固）。。

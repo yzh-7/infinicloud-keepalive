@@ -23,13 +23,16 @@ InfiniCLOUD 账号自动保活：每天模拟一次浏览器登录，防止账�
 |---|---|
 | `keep_alive.py` | 全部逻辑：5 步 OAuth2 登录（运行时泛化解析表单 + 邮箱 Passcode IMAP 取码）+ 可选 WebDAV PROPFIND + 多账号 |
 | `.github/workflows/keep_alive.yml` | 每天北京时间 02:00（`CRON_TZ: Asia/Shanghai` 直接写 `0 2 * * *`）自动跑 + 可手动触发 |
-| `tests/test_keep_alive.py` | 离线单元测试（63 用例，mock 掉网络，可本地直接跑） |
+| `tests/test_keep_alive.py` | 离线单元测试（74 用例，mock 掉网络，可本地直接跑） |
 | `requirements.txt` | requests / certifi / urllib3 |
 | `.gitignore` | 排除本地 `config.json`（含密码，永不入库） |
 
 ## 部署（三步）
 
 1. 在 GitHub 新建仓库（public/private 均可，敏感信息只存在 Secrets 里），把这些文件推上去
+   ⚠️ 但注意：免费计划下私库的 `on: schedule` **不会触发**（GitHub 官方规则：cron
+   只对公库或付费计划生效，这不是延迟问题）——不想公开仓库就每天手动 **Run workflow**；
+   公库则全自动。
 2. 仓库 **Settings → Secrets and variables → Actions**，添加：
 
    | Name | Value | 必填 |
@@ -95,7 +98,7 @@ python3 keep_alive.py --no-probe          # 跳过 WebDAV 探活
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v    # 63 用例，离线，不碰网络
+python3 -m unittest discover -s tests -v    # 74 用例，离线，不碰网络
 ```
 
 设计取舍与每类测试的对应关系见 [DESIGN.md §6](DESIGN.md)。
