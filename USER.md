@@ -1,169 +1,189 @@
-# 使用文档
+# User guide: InfiniCLOUD keep-alive
 
-面向第一次部署的人：从零到「每天自动保活 + 失败知道」，约 10 分钟。
-设计原理见 [DESIGN.md](DESIGN.md)。
+English | [中文](USER.zh.md)
 
----
+Read this before your first deployment: from zero to a daily automatic keep-alive with failure
+notifications, in about 10 minutes. Design rationale is in [design doc](DESIGN.md).
 
-## 1. 前置条件
+## Prerequisites
 
-| 需要 | 说明 |
+| Need | Note |
 |---|---|
-| 1 个 GitHub 账号 | 免费版私库 2000 分钟/月 ubuntu runner（公库不限量）。本工作流 2 个作业：正常每天 3–4 分钟（≈100–120 分钟/月），最坏（Passcode 三轮重试）每天 ~40 分钟（≈1200 分钟/月）——都够用 |
-| 1 个 InfiniCLOUD 账号 | 要保活的账号 |
-| （可选）WebDAV 凭据 | 想要额外的存储使用痕迹才需要，见 §4 |
+| 1 GitHub account | free-plan private repo: 2000 ubuntu runner minutes/month (public unlimited). This workflow has 2 jobs: 3–4 min/day normally (≈100–120 min/month), worst case ~40 min/day (~1200 min/month) with the passcode's three retry rounds — both within quota |
+| 1 InfiniCLOUD account | the account to keep alive |
+| (optional) WebDAV credentials | needed only for the extra trace of storage use; see [WebDAV probe](#webdav-probe) |
 
-## 2. 部署到 GitHub Actions
+## Deploying to GitHub Actions
 
-**① 建仓推代码**
+### Create the repo and push
 
 ```bash
 cd infinicloud-keepalive
-git remote add origin git@github.com:<你的用户名>/infinicloud-keepalive.git
+git remote add origin git@github.com:<your-user>/infinicloud-keepalive.git
 git push -u origin main
 ```
 
-仓库 public/private 都行——密码只存在 GitHub Secrets（加密存储），仓库里没有。
-⚠️ 但免费计划下私库的 `on: schedule` **不会触发**（GitHub 官方规则：cron 只对
-公库或付费计划生效，不是延迟问题）——私库就每天手动 **Run workflow** 一次；
-公库则全自动。
+Public or private repo both work — passwords live only in GitHub Secrets (encrypted storage),
+never in the repo. Note: on the free plan, private-repo `on: schedule` **never fires**
+(official GitHub rule: cron triggers only for public repos or paid plans — not a delay
+issue); private repo → click **Run workflow** manually every day; public repo → fully
+automatic.
 
-**② 配置 Secrets**
+### Configure secrets
 
-仓库页 → **Settings → Secrets and variables → Actions → New repository secret**：
+Repo page → **Settings → Secrets and variables → Actions → New repository secret**:
 
-| Name | 示例值 | 必填 |
+| Name | Example | Required |
 |---|---|:--:|
-| `INFINICLOUD_ACCOUNTS` | `zhangsan:pass1234`（多账号逗号分隔：`a:1, b:2`） | ✅ |
-| `INFINICLOUD_WEBDAV_URL` | `https://xxx.infini-cloud.net/xxx/`（Apps Connection 页面给的 WebDAV 根地址） | 可选 |
-| `INFINICLOUD_WEBDAV_USER` | WebDAV 用户名 | 可选 |
-| `INFINICLOUD_WEBDAV_PASS` | WebDAV 密码（可能与账号密码不同） | 可选 |
-| `INFINICLOUD_IMAP_AUTH` | QQ 邮箱授权码（16 位，不是邮箱登录密码，生成方法见 §4.1） | ✅ 服务端触发邮箱 Passcode 时必填 |
-| `INFINICLOUD_IMAP_USER` | 收码的邮箱地址（= 账号邮箱，完整地址） | 配了 AUTH 就必填（缺了启动即报错） |
-| `INFINICLOUD_IMAP_HOST` | 默认 `imap.qq.com:993`，非 QQ 邮箱才填 | 可选 |
+| `INFINICLOUD_ACCOUNTS` | `zhangsan:pass1234` (multiple accounts comma-separated: `a:1, b:2`) | required |
+| `INFINICLOUD_WEBDAV_URL` | `https://xxx.infini-cloud.net/xxx/` (the WebDAV root from the Apps Connection page) | optional |
+| `INFINICLOUD_WEBDAV_USER` | the WebDAV username | optional |
+| `INFINICLOUD_WEBDAV_PASS` | the WebDAV password (may differ from the account password) | optional |
+| `INFINICLOUD_IMAP_AUTH` | QQ Mail authorization code (16 chars, not the mailbox login password; see [Mail passcode](#mail-passcode)) | required when the server triggers the email passcode |
+| `INFINICLOUD_IMAP_USER` | the mailbox that receives the code (= the account email, full address) | required if AUTH is set (missing → startup error) |
+| `INFINICLOUD_IMAP_HOST` | default `imap.qq.com:993`; set only for non-QQ mail | optional |
 
-所有 Secrets 统一带 `INFINICLOUD_` 前缀，方便这个仓库将来再放别的服务的
-Secrets 时按前缀分区。只填 `INFINICLOUD_ACCOUNTS` 也能用：那时只做登录保活，
-自动跳过 WebDAV 探活。
+All secrets share the `INFINICLOUD_` prefix, so other services' secrets can be partitioned
+by prefix in this repo later. `INFINICLOUD_ACCOUNTS` alone is enough: it then only does
+login keep-alive and skips the WebDAV probe automatically.
 
-**多个账号**：全部写进同一个 `INFINICLOUD_ACCOUNTS`，逗号分隔。每个账号用
-独立 Session、独立 cookie 池，一个账号失败不影响其他账号；WebDAV 探活是全局
-一次（一个 WebDAV 凭据），对应主账号即可。
+**Multiple accounts**: put them all in the same `INFINICLOUD_ACCOUNTS`, comma-separated.
+Each account uses its own Session and cookie pool; one failure does not affect the others.
+The WebDAV probe is global (one WebDAV credential set), corresponding to the primary account.
 
-**③ 手动验证一次**
+### Verify once manually
 
-仓库页 → **Actions** 标签 → 选 *InfiniCLOUD Keep Alive* → **Run workflow**。
-成功的日志结尾是：
+Repo page → **Actions** tab → *InfiniCLOUD Keep Alive* → **Run workflow**. The log ends with:
 
-```
-[你的账号] ✓ 登录成功，账号已保活
+```text
+[your-account] ✓ 登录成功，账号已保活
 全部完成
 ```
 
-**④ 配置失败通知（一次性，30 秒）**
+### Set up failure notifications (one-time)
 
-- **手机 App / 通知收件箱**：默认就生效，失败 run 会进 GitHub 通知
-- **邮件**：仓库页右上角铃铛图标 → **Customize** → Email 区把 **Builds** 设为 *All activity*
+- **Mobile app / notification inbox**: on by default; failed runs land in GitHub notifications
+- **Email**: bell icon top-right of the repo page → **Customize** → set **Builds** to
+  *All activity* in the Email section
 
-之后什么都不用管：cron 每天北京时间 02:00 自动执行；失败时 GHA 标红，通知自动来。
+After that, nothing to do: the cron runs daily at 02:00 Beijing time; on failure GHA goes
+red and the notifications arrive automatically.
 
-## 3. 本地运行（调试用）
+## Running locally (debugging)
 
 ```bash
 pip install -r requirements.txt
 
-# 环境变量方式（INFINICLOUD_ 前缀优先；无前缀同名变量本地裸跑也认）
+# environment variables (INFINICLOUD_ prefix wins; the bare unprefixed names are also read for local runs)
 INFINICLOUD_ACCOUNTS="a:1" python3 keep_alive.py
 
-# 本地配置文件方式（config.json 已 gitignore，密码不会入库）
-python3 keep_alive.py --list                 # 只列出账号
-python3 keep_alive.py --accounts a          # 只跑指定账号
-python3 keep_alive.py --no-probe           # 跳过 WebDAV 探活
+# local config file (config.json is gitignored; passwords never enter the repo)
+python3 keep_alive.py --list                 # list accounts
+python3 keep_alive.py --accounts a          # run only named accounts
+python3 keep_alive.py --no-probe           # skip the WebDAV probe
 ```
 
-config.json 格式：
+config.json format:
 
 ```json
 {
   "accounts": [{"id": "a@x.com", "password": "1"}],
   "webdav": {"url": "https://...", "user": "a", "password": "1"},
-  "mail": {"host": "imap.qq.com:993", "user": "a@x.com", "auth": "授权码"}
+  "mail": {"host": "imap.qq.com:993", "user": "a@x.com", "auth": "16-char auth code"}
 }
 ```
 
-单元测试（离线，不碰网络）：
+Unit tests (offline, no network):
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-## 4. 可选：WebDAV 探活
+## WebDAV probe
 
-**为什么**：官方 2026-05 公告会处理「长期不活跃」账号，但没说"活跃"按什么算。
-登录只是"进门"，真正访问存储才算"使用"。脚本在登录成功后对 WebDAV 根目录发一次
-`PROPFIND`（只读，207 即通过），不创建、不修改任何文件。
+**Why**: the official 2026-05 announcement handles "long-term inactivity" accounts without
+defining what counts as "active". Login is only "opening the door"; a real access to the
+storage counts as "use". After a successful login the script sends one `PROPFIND` (read-only;
+207 = pass) to the WebDAV root; it creates and modifies no files.
 
-**凭据在哪拿**：登录官网 → My Page → **Apps Connection** 页面，会列出
-WebDAV 的 URL / 用户名 / 密码（密码可能与账号密码不同，也可以自己改）。
+**Where the credentials come from**: log in to the official site → My Page →
+**Apps Connection**; it lists the WebDAV URL / username / password (the password may differ
+from the account password, and can be changed by you).
 
-## 4.1 邮箱 Passcode：IMAP 取码凭据
+## Mail passcode
 
-**2026-12 起**，InfiniCLOUD 登录在提交账号密码后可能弹出**邮箱 Passcode** 环节
-（Keycloak OTP，验证码发到账号邮箱）。脚本通过 IMAP 自动收取这封邮件并回填：
+**Since 2026-12**, InfiniCLOUD login may pop an **email passcode** step after the
+account/password submission (Keycloak OTP; the code is delivered to the account's mailbox).
+The script fetches this mail via IMAP and submits it back:
 
-1. 登录 QQ 邮箱（mail.qq.com）
-2. **设置 → 账户 → POP3/IMAP/SMTP 服务 → 开启 IMAP 服务**（需短信验证）
-3. 点击「生成授权码」，得到一个 **16 位授权码**（不是 QQ 密码，也不是邮箱登录密码）
-4. 把它填进 `INFINICLOUD_IMAP_AUTH`（本地则写 config.json 的 `mail.auth`）
+1. Log in to QQ Mail (mail.qq.com)
+2. **Settings → Account → POP3/IMAP/SMTP service → enable the IMAP service** (SMS verification
+   required)
+3. Click "generate authorization code" to get a **16-char authorization code** (not the QQ
+   password, not the mailbox login password)
+4. Put it in `INFINICLOUD_IMAP_AUTH` (locally: `mail.auth` in config.json)
 
-取码行为：登录脚本每 10 秒扫一次 INBOX 最新 10 封邮件（全量搜索取最新、按发件人/主题匹配
-InfiniCLOUD；不依赖 QQ 不可靠的 SINCE 过滤），最长等 600 秒；**整个窗口复用一条 IMAP 连接**（每 10 秒只重新搜索取信、不重新登录——QQ 对 IMAP 登录有频控，每轮都登录会把自己限死）；只读 INBOX，不删邮件。未配置授权码时，若服务端要求
-Passcode，脚本会在第 3 步报明确错误并退出 1。
+Code-fetch behavior: the login script polls the INBOX's latest 10 mails every 10 s (full
+search, newest first, matched to InfiniCLOUD by sender/subject; it does not rely on QQ's
+unreliable SINCE filter), up to 600 s; **one IMAP connection is reused for the whole window**
+(each poll re-searches and fetches, never re-logs in — QQ rate-limits IMAP logins, and
+logging in every round would self-throttle); read-only INBOX, no mail is deleted. When no
+authorization code is configured but the server requests a passcode, the script raises a
+clear error at step 3 and exits 1.
 
-## 5. 排障
+## Troubleshooting
 
-### 5.1 按退出码
+### By exit code
 
-| 退出码 | 含义 | 首先检查 |
+| Exit code | Meaning | Check first |
 |:--:|---|---|
-| 1 | 有账号登录失败 | 日志里的「第 N 步失败」（下表）；先在手机浏览器手动登录一次官网确认流程是否变化 |
-| 2 | 登录成功但 WebDAV 探活失败 | 401 → `INFINICLOUD_WEBDAV_PASS` 填错；5xx/超时 → 服务端或网络 |
-| 3 | 配置错误 | `INFINICLOUD_ACCOUNTS` Secret 没配或格式不对（必须是 `id:password`） |
+| 1 | One or more accounts failed to log in | the "step N failed" line in the log (table below); first log in manually from a phone browser to confirm whether the flow changed |
+| 2 | Login ok, but the WebDAV probe failed | 401 → `INFINICLOUD_WEBDAV_PASS` is wrong; 5xx/timeout → server or network |
+| 3 | Configuration error | the `INFINICLOUD_ACCOUNTS` secret is missing or malformed (must be `id:password`) |
 
-### 5.2 按失败步骤（日志会打印 `第 N 步`，当前 5 步，第 3 步仅在服务端要求邮箱 Passcode 时发生）
+### By failure step
 
-| 步骤 | 现象 | 可能原因 |
+The log prints `step N`; currently 5 steps, and step 3 only happens when the server requests the email passcode.
+
+| Step | Symptom | Possible cause |
 |:--:|---|---|
-| 1 | SSO 入口没落到登录表单页 | SSO 入口地址变了；或登录页改版到没有 password 表单（看 HTML） |
-| 2 | POST 表单后既没拿到 302 也没进 Passcode 页 | 密码错；或表单加了新字段/人机验证（日志会列出当前表单字段名，对着加） |
-| 3 | 邮箱 Passcode 环节失败 | ① 没配 `INFINICLOUD_IMAP_AUTH`（或配了 AUTH 没配 USER——启动时即报「配了取码授权码…但没配邮箱地址」）；② 600 秒内没等到**新**验证码邮件——发码邮件的 SMTP 送达可能滞后 5 分钟以上（码本身 15 分钟有效，窗口已预留）；若此前短时间反复请求过码，服务端也可能暂时不新发，冷却一段时间再重跑；③ 邮件格式变了、或 IMAP 凭据错（日志会列出收件箱主题） |
-| 4 | 302 跳转链异常 | 跳转中断（非 200/30x）、超过 8 跳、或又落回登录表单 |
-| 5 | 被弹回登录页 | 凭据错误或登录态没建立 |
-| 0 | 网络异常 | 偶发网络问题（重试后仍失败）；GHA runner 出口 IP 被限流 |
+| 1 | SSO entry did not land on the login form page | the SSO entry URL changed; or the login page was revised without a password form (check the HTML) |
+| 2 | After POSTing the form, neither a 302 nor a passcode page | wrong password; or the form gained new fields / human verification (the log lists the current field names — add them) |
+| 3 | the email passcode step failed | 1) `INFINICLOUD_IMAP_AUTH` not set (or AUTH set but USER missing — startup error "auth code set but no mailbox address"); 2) no **new** code mail within 600 s — SMTP delivery of the code mail may lag 5+ minutes (the code itself is valid 15 minutes; the window already accounts for this); if the code was requested repeatedly in a short window, the server may temporarily stop issuing it — wait out the cooldown and re-run; 3) the mail format changed, or the IMAP credentials are wrong (the log lists the inbox subjects) |
+| 4 | 302 redirect chain anomaly | chain broken (non-200/30x), over 8 hops, or landed back on the login form |
+| 5 | bounced back to the login page | bad credentials or session not established |
+| 0 | network error | transient network issue (still failing after retry); GHA runner egress IP throttled |
 
-### 5.3 常见疑问
+### FAQ
 
-- **GHA 显示红色是不是脚本坏了？** 是设计如此：任何失败都返回非零退出码，
-  红色 = 该去看通知/日志了；绿色 = 一切正常。
-- **cron 没在精确 02:00 触发？** 公库：免费 GHA 的 schedule 有延迟（可能晚几分钟到半小时），
-  对保活场景无所谓。**私库 + 免费计划：不会触发**（GitHub 官方规则，`on: schedule`
-  只对公库或付费计划生效）——每天手动 **Run workflow**，或把仓库转 public。
-- **配额够吗？** 私库免费版 2000 分钟/月；本工作流正常 ~120 分钟/月（2 个作业、每天 3–4 分钟），
-  最坏 ~1200 分钟/月，都够用。公库不限量。额度 1 号重置。
-- **仓库长期没 push 时 cron 可能不触发？** GitHub 已知行为：长期无活动的仓库，
-  schedule 任务可能被跳过。平时每月手动 Run 一次（或 push 一下）即可保持活性。
-- **会限流/被封吗？** 官方对「不活跃」有处理，对保活频率没有文档承诺；
-  每天 1 次是温和的。多账号之间脚本自动间隔 2 秒。
-- **密码安全？** 密码只存在于 GitHub Secrets（加密）和本地 gitignore 的
-  config.json 里，仓库文件本身可以完全公开。
-- **官方 2026-07-07 换过认证系统**（强制重置密码），**2026-12 SSO 迁到了 Keycloak**，并在 12 月加入了**邮箱 Passcode** 环节（见 §4.1）（`sso.infinicloud.com`）。如果某天突然全挂，优先怀疑服务端流程又变了；
-  好在登录表单是运行时解析的，字段名变化（如 `id`→`username`）脚本会自动跟随。
+- **GHA shows red — is the script broken?** By design: any failure returns a non-zero exit
+  code; red = go look at the notification/log; green = all fine.
+- **cron did not fire at exactly 02:00?** Public repo: free GHA schedules are delayed
+  (minutes to ~30 min late) — irrelevant for keep-alive. **Private + free plan: never
+  fires** (official GitHub rule, `on: schedule` only for public repos or paid plans) — run
+  **Run workflow** manually daily, or make the repo public.
+- **Is the quota enough?** Free private repo: 2000 minutes/month; this workflow ~120
+  minutes/month normally (2 jobs, 3–4 min/day), ~1200 minutes/month worst case — both fine.
+  Public: unlimited. The quota resets on the 1st.
+- **cron may skip repos that have not been pushed for a long time?** Known GitHub behavior:
+  schedule tasks on long-inactive repos may be skipped. A manual Run monthly (or a push)
+  keeps it alive.
+- **Will it be throttled / banned?** The official side handles "inactivity" but makes no
+  documented commitment on keep-alive frequency; once a day is gentle. Multi-account runs are
+  spaced 2 s apart automatically.
+- **Password safety?** Passwords exist only in GitHub Secrets (encrypted) and the local
+  gitignored config.json; the repo files themselves can be fully public.
+- **The official side changed the authentication system on 2026-07-07** (forced password
+  reset), **moved SSO to Keycloak in 2026-12**, and added the **email passcode** step in
+  2026-12 (see [Mail passcode](#mail-passcode), `sso.infinicloud.com`). If everything suddenly
+  fails, suspect a server-side flow change first; the login form is parsed at runtime, so
+  field renames (e.g. `id`→`username`) are followed automatically.
 
-## 6. 日常运维节奏
+## Routine operations cadence
 
-| 频率 | 动作 |
+| Cadence | Action |
 |---|---|
-| 每天 | 什么都不用做（cron） |
-| 收到失败通知 | 看 GHA 日志的失败步骤 → 按 §5.2 表处理 |
-| 每季度 | 手动 Run 一次确认流程还活着；顺便看看官网有没有改版 |
-| 网站大改版后 | 更新 `SVC` 表 + 步骤标记 → 跑单测 → 手动 Run 验证 |
+| Daily | nothing to do (cron) |
+| On a failure notification | read the failing step in the GHA log → handle per the [By failure step](#by-failure-step) table |
+| Quarterly | a manual Run to confirm the flow is alive; check the official site for revisions |
+| After a major site revision | update the `SVC` table + step markers → run the unit tests → verify with a manual Run |
